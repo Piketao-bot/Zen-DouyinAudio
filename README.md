@@ -4,6 +4,12 @@
 
 An LSPosed module for Douyin (TikTok CN): copy a video link, and the original audio track is saved automatically in the background.
 
+## 说明
+
+- 本模块是作者**个人自用**的小工具，顺手公开出来，仅供学习交流。
+- **随缘更新**：不保证维护，不保证适配所有机型与抖音版本；提 Issue 不保证回复。
+- 下载的内容请仅限个人欣赏，尊重原作者版权，勿用于商业用途或二次传播。
+
 ## 功能
 
 - **复制即保存**：抖音内「分享 → 复制链接」后自动触发，无需任何额外操作
