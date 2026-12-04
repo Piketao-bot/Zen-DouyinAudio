@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.zen.douyinaudio"
+    android:versionCode="14"
+    android:versionName="2.3">
+    <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="30" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <application android:label="Zen" android:icon="@drawable/ic_launcher" android:roundIcon="@drawable/ic_launcher" android:allowBackup="false">
+        <service android:name=".SaveService" android:exported="true" />
+        <activity android:name=".MainActivity" android:exported="true"
+            android:theme="@android:style/Theme.Material.Light" />
+        <activity-alias android:name=".LauncherAlias" android:enabled="true"
+            android:exported="true" android:icon="@drawable/ic_launcher"
+            android:label="Zen" android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <meta-data android:name="xposedmodule" android:value="true" />
+        <meta-data android:name="xposeddescription" android:value="在抖音里复制链接后，自动把视频原声音频保存到下载文件夹" />
+        <meta-data android:name="xposedminversion" android:value="82" />
+        <meta-data android:name="xposedscope" android:resource="@array/xposed_scope" />
+    </application>
+</manifest>
