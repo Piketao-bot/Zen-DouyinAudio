@@ -1381,6 +1381,7 @@ public final class XhsHook {
         long framesQueued = 0;
         final long totalFramesEnc = totalSamples / Math.max(1, channels);
         long lastPct = -1;
+        final long encT0 = System.currentTimeMillis();
         byte[] inChunk = new byte[131072];
         while (!outDone2) {
             if (!inDone2) {
@@ -1428,7 +1429,14 @@ public final class XhsHook {
                             long pct = framesQueued * 100 / totalFramesEnc;
                             if (pct >= lastPct + 5 && pct <= 100) {
                                 lastPct = pct;
-                                updateProgress("Zen：处理音频中 " + pct + "%");
+                                String etaTxt = "";
+                                long elapsedMs = System.currentTimeMillis() - encT0;
+                                if (pct >= 10 && framesQueued > 0 && elapsedMs > 500) {
+                                    long etaSec = Math.max(1, Math.round(
+                                            (elapsedMs / 1000.0) * (totalFramesEnc - framesQueued) / framesQueued));
+                                    etaTxt = " · 还剩约" + etaSec + "秒";
+                                }
+                                updateProgress("Zen：处理音频中 " + pct + "%" + etaTxt);
                             }
                         }
                     }
