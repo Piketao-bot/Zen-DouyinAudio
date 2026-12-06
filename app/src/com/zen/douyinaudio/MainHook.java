@@ -35,6 +35,16 @@ public class MainHook implements IXposedHookLoadPackage {
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
+        // Xiaohongshu diagnostic: fully isolated branch, added 2026-12-06.
+        // Douyin code paths below are untouched; XHS runs in its own process.
+        if ("com.xingin.xhs".equals(lpparam.packageName)) {
+            try {
+                XhsHook.init(lpparam);
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + "xhs init failed: " + t);
+            }
+            return;
+        }
         if (!DOUYIN_PKG.equals(lpparam.packageName)) return;
         if (!lpparam.packageName.equals(lpparam.processName)) return;
         XposedBridge.log(TAG + "loaded into process " + lpparam.processName);
