@@ -186,62 +186,69 @@ public final class XhsHook {
         return null;
     }
 
+
+
+
+    // The pill only appears if the save is still running after ~1.2s:
+    // quick saves finish with just the success toast, no flashing UI.
+    private static volatile int progressGen = 0;
+    private static volatile String progressLatest = null;
+    private static volatile boolean progressShown = false;
+
     private static void showProgress(final String text) {
-        new Handler(Looper.getMainLooper()).post(new Runnable() {
+        progressLatest = text;
+        progressShown = false;
+        final int gen = ++progressGen;
+        new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
             @Override
             public void run() {
-                try {
-                    View host = progressHost();
-                    if (host == null) return;
-                    Activity a = lastActivity;
-                    if (a == null) return;
-                    if (progressView == null) {
-                        progressView = new TextView(a);
-                        progressView.setTextColor(Color.WHITE);
-                        progressView.setTextSize(13);
-                        progressView.setPadding(dp(a, 14), dp(a, 8), dp(a, 14), dp(a, 8));
-                        android.graphics.drawable.GradientDrawable bg =
-                                new android.graphics.drawable.GradientDrawable();
-                        bg.setColor(0xCC222222);
-                        bg.setCornerRadius(dp(a, 16));
-                        progressView.setBackground(bg);
-                    }
-                    if (progressView.getParent() != null) {
-                        ((ViewGroup) progressView.getParent()).removeView(progressView);
-                    }
-                    android.widget.FrameLayout.LayoutParams lp = new android.widget.FrameLayout.LayoutParams(
-                            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                    lp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
-                    lp.bottomMargin = dp(a, 96);
-                    ((ViewGroup) host).addView(progressView, lp);
-                    progressView.setText(text);
-                } catch (Throwable ignored) {
-                }
+                if (gen != progressGen) return; // superseded or already hidden
+                attachProgress(progressLatest);
             }
-        });
+        }, 1200);
+    }
+
+    private static void attachProgress(String text) {
+        try {
+            View host = progressHost();
+            if (host == null) return;
+            Activity a = lastActivity;
+            if (a == null) return;
+            if (progressView == null) {
+                progressView = new TextView(a);
+                progressView.setTextColor(Color.WHITE);
+                progressView.setTextSize(13);
+                progressView.setPadding(dp(a, 14), dp(a, 8), dp(a, 14), dp(a, 8));
+                android.graphics.drawable.GradientDrawable bg =
+                        new android.graphics.drawable.GradientDrawable();
+                bg.setColor(0xCC222222);
+                bg.setCornerRadius(dp(a, 16));
+                progressView.setBackground(bg);
+            }
+            if (progressView.getParent() != null) {
+                ((ViewGroup) progressView.getParent()).removeView(progressView);
+            }
+            android.widget.FrameLayout.LayoutParams lp = new android.widget.FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+            lp.bottomMargin = dp(a, 96);
+            ((ViewGroup) host).addView(progressView, lp);
+            progressView.setText(text);
+            progressShown = true;
+        } catch (Throwable ignored) {
+        }
     }
 
     private static void updateProgress(final String text) {
+        progressLatest = text;
+        if (!progressShown) return; // pill not up yet; latest text is remembered
         new Handler(Looper.getMainLooper()).post(new Runnable() {
             @Override
             public void run() {
                 try {
-                    if (progressView == null) {
-                        showProgress(text);
-                        return;
+                    if (progressView != null && progressView.getParent() != null) {
+                        progressView.setText(text);
                     }
-                    if (progressView.getParent() == null) {
-                        View host = progressHost();
-                        if (host == null) return;
-                        Activity a = lastActivity;
-                        if (a == null) return;
-                        android.widget.FrameLayout.LayoutParams lp = new android.widget.FrameLayout.LayoutParams(
-                                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                        lp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
-                        lp.bottomMargin = dp(a, 96);
-                        ((ViewGroup) host).addView(progressView, lp);
-                    }
-                    progressView.setText(text);
                 } catch (Throwable ignored) {
                 }
             }
@@ -249,6 +256,9 @@ public final class XhsHook {
     }
 
     private static void hideProgress() {
+        progressGen++; // cancel any pending delayed show
+        progressShown = false;
+        progressLatest = null;
         new Handler(Looper.getMainLooper()).post(new Runnable() {
             @Override
             public void run() {
