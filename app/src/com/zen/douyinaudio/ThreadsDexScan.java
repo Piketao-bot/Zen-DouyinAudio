@@ -97,6 +97,13 @@ public final class ThreadsDexScan {
         public final List<MethodRef> boundary = new ArrayList<MethodRef>();
         // Permalink A06-style step, or null.
         public MethodRef permalinkA06;
+        // Media video accessors (e.g. AA8/A8G in 457), discovered by
+        // shape: no-arg methods on com.instagram.feed.media.Media
+        // returning List whose code references the marker string.
+        // videoVersions: "video_versions" (rendition list); carousel:
+        // "carousel_media" (child media list). Or null when not found.
+        public String mediaVideoVersionsMethod;
+        public String mediaCarouselMethod;
         // Legacy v3.28 rules (fallback for older versions).
         public final List<MethodRef> legacyBoundary = new ArrayList<MethodRef>();
         public final List<MethodRef> legacyPermalink = new ArrayList<MethodRef>();
@@ -114,6 +121,9 @@ public final class ThreadsDexScan {
     private static final String PERMALINK_CLASS =
             "com.instagram.barcelona.permalink.adsusecase.PermalinkAdsUseCase";
     private static final String PERMALINK_MARKER = "threads_permalink_";
+    private static final String MEDIA_CLASS = "com.instagram.feed.media.Media";
+    private static final String VIDEO_VERSIONS_MARKER = "video_versions";
+    private static final String CAROUSEL_MARKER = "carousel_media";
     private static final int MAX_DEX_FILES = 64;
     private static final int ACC_STATIC = 0x0008;
     private static final int ACC_INTERFACE = 0x0200;
@@ -304,10 +314,17 @@ public final class ThreadsDexScan {
             }
         }
         int sponsoredIdx = -1;
+        int videoVersionsIdx = -1;
+        int carouselIdx = -1;
         for (int i = 0; i < t.strings.length; i++) {
             if (MARKER.equals(t.strings[i])) {
                 sponsoredIdx = i;
-                break;
+            }
+            if (VIDEO_VERSIONS_MARKER.equals(t.strings[i])) {
+                videoVersionsIdx = i;
+            }
+            if (CAROUSEL_MARKER.equals(t.strings[i])) {
+                carouselIdx = i;
             }
         }
         for (int ci = 0; ci < t.classDefsSize; ci++) {
@@ -332,6 +349,21 @@ public final class ThreadsDexScan {
                 boolean isAbstract = (m.access & ACC_ABSTRACT) != 0;
                 String name = t.methodNames[m.methodIdx];
                 if (isAbstract || m.codeOff == 0) continue;
+                // Media video accessors: no-arg methods on Media
+                // returning List whose code references the marker string.
+                // (457: AA8 references "video_versions", A8G
+                // "carousel_media".)
+                if (MEDIA_CLASS.equals(className) && params.length == 0
+                        && LIST_TYPE.equals(ret)) {
+                    if (r.mediaVideoVersionsMethod == null && videoVersionsIdx >= 0
+                            && codeReferencesString(b, m.codeOff, videoVersionsIdx)) {
+                        r.mediaVideoVersionsMethod = name;
+                    }
+                    if (r.mediaCarouselMethod == null && carouselIdx >= 0
+                            && codeReferencesString(b, m.codeOff, carouselIdx)) {
+                        r.mediaCarouselMethod = name;
+                    }
+                }
                 // Permalink A06: static (PermalinkAdsUseCase, List) ->
                 // void whose code references a "threads_permalink_" string.
                 if (r.permalinkA06 == null

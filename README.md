@@ -4,9 +4,9 @@
 
 - **抖音**：复制链接，即自动把视频的原声音频保存下来。没有界面按钮，不用分享到第三方 App，复制完该干嘛干嘛，音频在后台存好。
 - **小红书**：分享面板里多一个「保存音频」按钮，点一下即把当前笔记的音频存下来（作者禁止保存的笔记也可以）。
-- **Threads**：自动过滤信息流里的广告帖子，推荐内容不受影响。
+- **Threads**：自动过滤信息流里的广告帖子，推荐内容不受影响；视频帖子点「复制链接」即保存视频。
 
-An LSPosed module for Douyin (TikTok CN), Xiaohongshu and Threads: auto-save Douyin audio in the background, save Xiaohongshu audio from the share panel, filter Threads feed ads.
+An LSPosed module for Douyin (TikTok CN), Xiaohongshu and Threads: auto-save Douyin audio in the background, save Xiaohongshu audio from the share panel, filter Threads feed ads and save Threads videos.
 
 ## 说明
 
@@ -38,6 +38,7 @@ An LSPosed module for Douyin (TikTok CN), Xiaohongshu and Threads: auto-save Dou
 
 - **四层过滤**：信息流边界、数据层、详情页广告请求、已渲染标签兜底，多层拦截
 - **只拦广告**：按广告类型识别，只过滤广告帖子，推荐内容（Suggested / Netego）不受影响
+- **保存视频**：视频帖子点分享面板或 ••• 菜单的「复制链接」，自动把视频存到 **Movies/Threads**；纯文字/图片帖子不受影响
 - **自动适配版本**：运行时按特征现找挂钩点，不锁死 Threads 版本
 
 ## 安装
@@ -54,7 +55,7 @@ An LSPosed module for Douyin (TikTok CN), Xiaohongshu and Threads: auto-save Dou
 
 小红书：打开视频笔记 → 分享 → 点「Zen · 保存音频」。看到「音频已保存到 音乐/Xiaohongshu」即完成。
 
-Threads：直接刷信息流，广告帖子会被过滤掉。
+Threads：直接刷信息流，广告帖子会被过滤掉。视频帖子：点分享面板或 ••• 菜单的「复制链接」，视频存到 Movies/Threads。
 
 ## 环境要求
 
@@ -73,7 +74,7 @@ Threads：直接刷信息流，广告帖子会被过滤掉。
 
 小红书部分：在分享面板注入按钮；点击后按文件密钥前缀把音频流绑定到当前笔记，下载后走同一套音量增强管线，经 MediaStore 发布到 `Music/Xiaohongshu`。全部处理均在本机完成。
 
-Threads 部分：在信息流交给缓存前过滤掉广告项，并拦截数据层与详情页的广告请求。
+Threads 部分：在信息流交给缓存前过滤掉广告项，并拦截数据层与详情页的广告请求。保存视频：拦截「复制链接」操作，直接取帖子的视频地址下载。
 
 ## 构建
 
@@ -88,7 +89,12 @@ bash build.sh   # 产物 build/Zen.apk
 
 ## 版本
 
-**v3.29**（当前版本）
+**v3.30**（当前版本）
+
+- 适配环境：Threads 部分适配 **Threads 457.0.0.57.74**；抖音 41.3、小红书 9.57.0 不变
+- **v3.30**：新增 Threads 保存视频——视频帖子点「复制链接」即保存到 Movies/Threads；去广告与抖音、小红书功能不变
+
+**v3.29**
 
 - 适配环境：Threads 部分适配 **Threads 457.0.0.57.74**；抖音 41.3、小红书 9.57.0 不变
 - **v3.29**：按 457 真包重写去广告的发现逻辑（修复上一版认不出 457 广告的问题）；详情页拦截改成只清广告候选，不再整段返回空

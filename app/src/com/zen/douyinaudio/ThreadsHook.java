@@ -79,6 +79,10 @@ public final class ThreadsHook {
     private static final int MAX_DISCOVERY_ATTEMPTS = 4; // 1 + 3 retries
 
     private static volatile ClassLoader appLoader;
+    // Last successful dex-scan result, shared with ThreadsVideoSave
+    // so the media accessors need no second scan. Volatile; may be
+    // null before the first discovery attempt finishes.
+    static volatile ThreadsDexScan.Result scanResult;
     private static final AtomicBoolean discoveryStarted = new AtomicBoolean(false);
     private static volatile boolean boundaryInstalled = false;
     private static volatile boolean permalinkInstalled = false;
@@ -107,6 +111,11 @@ public final class ThreadsHook {
 
         installLabelLayer();
         installPandoLayer();
+
+        // Video download (v3.30): copy-link trigger; idempotent, and
+        // retried from onDiscoveryDone() if the class is not loadable
+        // yet at this point.
+        ThreadsVideoSave.init(appLoader);
 
         // Discovery runs after Application.attach() (class loader ready).
         // attach() is final on Application, so it cannot be overridden away.
@@ -159,7 +168,7 @@ public final class ThreadsHook {
         }
     }
 
-    private static Context appContext() {
+    static Context appContext() {
         try {
             android.app.Application app = AndroidAppHelper.currentApplication();
             if (app != null) return app;
@@ -212,6 +221,7 @@ public final class ThreadsHook {
     private static void runDiscoveryAttempt(int attempt) {
         try {
             ThreadsDexScan.Result r = ThreadsDexScan.scanApk(apkPaths(appContext()));
+            scanResult = r; // shared with ThreadsVideoSave
             log("dex scan attempt " + attempt + ": " + r.dexFiles + " dex, "
                     + r.classes + " classes, " + r.methods + " methods"
                     + ", feedItem=" + r.feedItemClass
@@ -220,6 +230,8 @@ public final class ThreadsHook {
                     + ", permalinkA06=" + (r.permalinkA06 != null)
                     + ", legacyBoundary=" + r.legacyBoundary.size()
                     + ", legacyPermalink=" + r.legacyPermalink.size()
+                    + ", mediaVideo=" + r.mediaVideoVersionsMethod
+                    + ", mediaCarousel=" + r.mediaCarouselMethod
                     + (r.error != null ? ", err=" + r.error : ""));
             // Validate the unit-type accessor at runtime: the enum it
             // returns must declare ad/recommendation constants (checked
@@ -375,6 +387,9 @@ public final class ThreadsHook {
     private static void onDiscoveryDone() {
         log("layers: boundary=" + boundaryInstalled + " pando=" + pandoInstalled
                 + " permalink=" + permalinkInstalled + " label=" + labelInstalled);
+        // Retry the video-download hook install in case the use-case
+        // class was not loadable at init() time (init is idempotent).
+        ThreadsVideoSave.init(appLoader);
         if (boundaryInstalled || pandoInstalled || permalinkInstalled || labelInstalled) {
             toastOnce("Zen：去广告已就位");
         } else {
@@ -382,7 +397,7 @@ public final class ThreadsHook {
         }
     }
 
-    private static List<String> apkPaths(Context ctx) {
+    static List<String> apkPaths(Context ctx) {
         List<String> out = new ArrayList<String>();
         if (ctx == null) return out;
         try {
