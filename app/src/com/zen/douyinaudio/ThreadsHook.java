@@ -48,6 +48,16 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 // invoke its unit-type accessor; the classifier checks the enum's name()
 // AND toString(), uppercased.
 //
+// v3.31: fixed the hook-install varargs bug — findAndHookMethod
+// was called with (Class[] params, hook), which javac packs into
+// Object[]{Class[], hook}; XposedHelpers then rejects the array as a
+// parameter type ("parameter type must either be specified as Class
+// or String"). All boundary/permalink/copy-link installs failed in
+// v3.29 AND v3.30 (the Pando layer alone made v3.29's feed look
+// clean on a quick test, masking it). hookWithParams() passes one
+// combined Object[] instead. Layers flags now mean "a hook actually
+// installed", not "candidates were found".
+//
 // Layers (independent — losing one does not lose the rest):
 //  1. Feed boundary: runtime dex discovery finds List-taking methods
 //     that invoke the feed item's unit-type accessor (feed-cache batch
@@ -353,6 +363,25 @@ public final class ThreadsHook {
         return null;
     }
 
+    // Hook a method whose parameter types were resolved at runtime.
+    // findAndHookMethod takes varargs: passing a Class[] PLUS the
+    // callback as separate arguments makes javac pack them into
+    // Object[]{Class[], hook}, so XposedHelpers sees the array itself
+    // as a parameter type and throws "parameter type must either be
+    // specified as Class or String" (v3.29/v3.30 on-device failure —
+    // every boundary/permalink/copy-link install failed this way).
+    // The single combined Object[] below is passed as the varargs
+    // array itself, so each Class lands as one parameter type.
+    // Do NOT call findAndHookMethod(clazz, name, paramsArray, hook)
+    // directly anywhere. Package-visible so ThreadsVideoSave can use it.
+    static XC_MethodHook.Unhook hookWithParams(Class<?> clazz, String methodName,
+                                               Class<?>[] params, XC_MethodHook hook) {
+        Object[] args = new Object[params.length + 1];
+        System.arraycopy(params, 0, args, 0, params.length);
+        args[params.length] = hook;
+        return XposedHelpers.findAndHookMethod(clazz, methodName, args);
+    }
+
     // Resolve a dex type descriptor to a Class for hooking. Primitives,
     // common java types, arrays, and app classes via the app loader.
     private static Class<?> resolveType(String desc) throws Exception {
@@ -386,7 +415,8 @@ public final class ThreadsHook {
 
     private static void onDiscoveryDone() {
         log("layers: boundary=" + boundaryInstalled + " pando=" + pandoInstalled
-                + " permalink=" + permalinkInstalled + " label=" + labelInstalled);
+                + " permalink=" + permalinkInstalled + " label=" + labelInstalled
+                + " copylink=" + ThreadsVideoSave.isCopyLinkInstalled());
         // Retry the video-download hook install in case the use-case
         // class was not loadable at init() time (init is idempotent).
         ThreadsVideoSave.init(appLoader);
@@ -417,6 +447,7 @@ public final class ThreadsHook {
     private static void installBoundary(List<ThreadsDexScan.MethodRef> methods,
                                         final String validAccessor) {
         if (boundaryInstalled) return;
+        int installed = 0;
         for (final ThreadsDexScan.MethodRef m : methods) {
             // Only install candidates that invoke the validated accessor
             // (when validation succeeded — otherwise install anyway,
@@ -432,7 +463,7 @@ public final class ThreadsHook {
                 final List<Integer> listArgs = m.listArgIndices;
                 final boolean returnsList =
                         "Ljava/util/List;".equals(m.returnDesc);
-                XposedHelpers.findAndHookMethod(clazz, m.methodName, params,
+                hookWithParams(clazz, m.methodName, params,
                         new XC_MethodHook() {
                             @Override
                             protected void beforeHookedMethod(MethodHookParam param) {
@@ -444,18 +475,24 @@ public final class ThreadsHook {
                                 sanitizeBoundaryAfter(param, listArgs, returnsList);
                             }
                         });
+                installed++;
                 log("boundary installed: " + m);
             } catch (Throwable t) {
                 log("boundary hook failed " + m + ": " + t);
             }
         }
-        boundaryInstalled = true;
+        // v3.31: the flag means "at least one hook actually installed",
+        // not "candidates were found" — the old unconditional set hid
+        // the v3.29/v3.30 total install failure from the diag.
+        if (installed > 0) boundaryInstalled = true;
+        log("boundary: installed " + installed + "/" + methods.size() + " hooks");
     }
 
     // Legacy v3.28 boundary: (int, int, List) -> non-void. Kept as a
     // fallback for older Threads versions only.
     private static void installLegacyBoundary(List<ThreadsDexScan.MethodRef> methods) {
         if (boundaryInstalled) return;
+        int installed = 0;
         for (ThreadsDexScan.MethodRef m : methods) {
             try {
                 Class<?> clazz = Class.forName(m.className, false, appLoader);
@@ -474,12 +511,15 @@ public final class ThreadsHook {
                                 sanitizeBoundaryAfter(param, listArgs, false);
                             }
                         });
+                installed++;
                 log("legacy boundary installed: " + m);
             } catch (Throwable t) {
                 log("legacy boundary hook failed " + m + ": " + t);
             }
         }
-        boundaryInstalled = true;
+        // v3.31: flag means a hook actually installed (see installBoundary).
+        if (installed > 0) boundaryInstalled = true;
+        log("legacy boundary: installed " + installed + "/" + methods.size() + " hooks");
     }
 
     // Before a batch reaches the feed cache: swap each List argument for
@@ -617,7 +657,7 @@ public final class ThreadsHook {
         try {
             Class<?> clazz = Class.forName(m.className, false, appLoader);
             Class<?>[] params = resolveParams(m);
-            XposedHelpers.findAndHookMethod(clazz, m.methodName, params,
+            hookWithParams(clazz, m.methodName, params,
                     new XC_MethodHook() {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) {

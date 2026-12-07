@@ -105,6 +105,10 @@ public class ThreadsVideoSave {
     private static volatile Class<?> mediaClass;
     private static volatile boolean inited;
     private static volatile boolean copyLinkInstalled;
+
+    static boolean isCopyLinkInstalled() {
+        return copyLinkInstalled;
+    }
     private static volatile Activity lastActivity;
 
     // Media video accessors, resolved lazily (see header). Method
@@ -161,7 +165,13 @@ public class ThreadsVideoSave {
                 return;
             }
             final Method hookMethod = target;
-            XposedHelpers.findAndHookMethod(useCase, hookMethod.getName(),
+            // v3.31: do NOT call findAndHookMethod(useCase, name,
+            // getParameterTypes(), hook) — javac packs the Class[]
+            // plus the hook into Object[]{Class[], hook} and
+            // XposedHelpers then rejects the array as a parameter
+            // type (v3.30 on-device failure). ThreadsHook.hookWithParams
+            // passes one combined Object[] instead.
+            ThreadsHook.hookWithParams(useCase, hookMethod.getName(),
                     hookMethod.getParameterTypes(), new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
