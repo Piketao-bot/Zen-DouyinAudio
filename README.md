@@ -4,9 +4,9 @@
 
 - **抖音**：复制链接，即自动把视频的原声音频保存下来。没有界面按钮，不用分享到第三方 App，复制完该干嘛干嘛，音频在后台存好。
 - **小红书**：分享面板里多一个「保存音频」按钮，点一下即把当前笔记的音频存下来（作者禁止保存的笔记也可以）。
-- **Threads**：长按帖子 → 复制文字，即弹出翻译（外文翻中文）。去广告功能正在重写，未包含在本版。
+- **Threads**：自动过滤信息流里的广告帖子，推荐内容不受影响。
 
-An LSPosed module for Douyin (TikTok CN), Xiaohongshu and Threads: auto-save Douyin audio in the background, save Xiaohongshu audio from the share panel, translate Threads posts.
+An LSPosed module for Douyin (TikTok CN), Xiaohongshu and Threads: auto-save Douyin audio in the background, save Xiaohongshu audio from the share panel, filter Threads feed ads.
 
 ## 说明
 
@@ -36,9 +36,9 @@ An LSPosed module for Douyin (TikTok CN), Xiaohongshu and Threads: auto-save Dou
 
 ### Threads 部分
 
-- **复制即翻译**：长按帖子 → 复制文字，自动弹出翻译窗口（原文 + 中文译文，可一键复制译文）
-- **谷歌免费接口**：无需 key、无需注册；帖子文字会发到谷歌翻译
-- **自动适配版本**：按系统剪贴板触发，不锁死 Threads 版本
+- **四层过滤**：信息流边界、数据层、详情页广告请求、已渲染标签兜底，多层拦截
+- **只拦广告**：按广告类型识别，只过滤广告帖子，推荐内容（Suggested / Netego）不受影响
+- **自动适配版本**：运行时按特征现找挂钩点，不锁死 Threads 版本
 
 ## 安装
 
@@ -54,7 +54,7 @@ An LSPosed module for Douyin (TikTok CN), Xiaohongshu and Threads: auto-save Dou
 
 小红书：打开视频笔记 → 分享 → 点「Zen · 保存音频」。看到「音频已保存到 音乐/Xiaohongshu」即完成。
 
-Threads：打开帖子 → 长按 → 复制文字，弹出翻译窗口。
+Threads：直接刷信息流，广告帖子会被过滤掉。
 
 ## 环境要求
 
@@ -73,7 +73,7 @@ Threads：打开帖子 → 长按 → 复制文字，弹出翻译窗口。
 
 小红书部分：在分享面板注入按钮；点击后按文件密钥前缀把音频流绑定到当前笔记，下载后走同一套音量增强管线，经 MediaStore 发布到 `Music/Xiaohongshu`。全部处理均在本机完成。
 
-Threads 部分：拦截剪贴板写入（帖子「复制文字」走剪贴板），把文字发到谷歌免费翻译接口，弹窗显示原文与译文。
+Threads 部分：在信息流交给缓存前过滤掉广告项，并拦截数据层与详情页的广告请求。
 
 ## 构建
 
@@ -88,7 +88,12 @@ bash build.sh   # 产物 build/Zen.apk
 
 ## 版本
 
-**v3.27**（当前版本）
+**v3.28**（当前版本）
+
+- 适配环境：Threads 部分适配 **Threads 457.0.0.57.74**；抖音 41.3、小红书 9.57.0 不变
+- **v3.28**：新增 Threads 去广告（四层过滤，只拦广告帖子，推荐内容不受影响）；v3.27 的翻译功能已移除（系统长按菜单自带翻译）
+
+**v3.27**
 
 - 适配环境：新增 Threads 部分，适配 **Threads 457.0.0.57.74**；抖音 41.3、小红书 9.57.0 不变
 - **v3.27**：新增 Threads 翻译——长按帖子 → 复制文字，弹出原文与中文译文（谷歌免费接口，无需 key）；去广告功能正在重写，未包含在本版

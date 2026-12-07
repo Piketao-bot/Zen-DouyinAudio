@@ -45,7 +45,8 @@ public class MainHook implements IXposedHookLoadPackage {
             }
             return;
         }
-        // Threads translation: fully isolated branch, added 2026-12-07 (v3.27).
+        // Threads ad-block: fully isolated branch, added 2026-12-07 (v3.27
+        // translation, replaced by ad-block in v3.28).
         // Douyin/XHS code paths below are untouched; Threads runs in its own process.
         if ("com.instagram.barcelona".equals(lpparam.packageName)) {
             try {
