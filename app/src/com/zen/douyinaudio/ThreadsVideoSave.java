@@ -45,6 +45,70 @@
 // param in a future version, the hook simply does not install
 // (fail-safe, logged to ZenThreadsDiag.txt).
 //
+// NESTED MEDIA (v3.34) — verified against the real 457 dex, offline:
+//   * Media has exactly ONE no-arg accessor returning a Media: A32,
+//     reading the Pando field "carousel_parent" (hash 1658869865 =
+//     "carousel_parent".hashCode(); Pando field hashes are Java
+//     String hashCodes — verified against video_versions 713258463
+//     and carousel_media). It is the parent of a carousel child,
+//     NOT a repost source.
+//   * Media has NO accessor for a reposted/quoted post: no Media
+//     method references "reposted_post"/"quoted_post" or loads their
+//     hashes (-1962612851 / 1226924311), and its backing schema X.5bQ
+//     has exactly one Media field (A2p = carousel_parent). The
+//     reposted/quoted Medias live one level UP, on the Thread/Post
+//     model (interface X/8wq; Pando impl X.1k9, JSON impl X.9nA):
+//     three no-arg Media accessors CU4 (own media), CU8 (quoted
+//     post's media), CYp (reposted post's media) — verified two ways
+//     (X.1k9.Ea2 reads the quoted_post/reposted_post tree hashes
+//     into fields A01/A02; the X.9ln JSON parser feeds the
+//     reposted_post Media into the ctor slot read by CYp).
+//
+// REPOST / QUOTE BRIDGE (v3.34, this fix) — the v3.34 note above said
+// "Media has no back-pointer to its owning post". That was WRONG:
+// the bridge exists, and the app itself uses it on exactly the Media
+// the save hook receives. In X.9YX.A08(Qmr)->Qgr (the ... menu's
+// per-item builder, classes9.dex) the app does, on DKy.A00 — the
+// same Media A1v hands to SaveRepository.A0O:
+//     Media.A35() -> X.8xn   ("text_post_app_info", Pando hash
+//                              -1198382791 = "text_post_app_info"
+//                              .hashCode(), verified in Java)
+//     X.8xn.Che() -> X.8wq   (the Thread/Post model; Pando impl
+//                              X.8xm.Che() reads field A0v, JSON impl
+//                              X.1j7.Che() reads field A0E — in both
+//                              impls the ONLY X.8wq field/method)
+//     X.8wq.CYp() -> reposted post's Media
+//     X.8wq.CU8() -> quoted post's media
+//     X.8wq.CU4() -> own media (= the save Media itself)
+// So NO menu capture / short-lived holder is needed: the save path
+// resolves the post model straight from its Media argument. The
+// repost that v3.33 could not save (william_maple0514, video
+// watermarked p_yukkirinrin_j) is a repost whose video lives in
+// CYp()'s Media; a quote's video lives in CU8()'s Media.
+//   * Discovery is shape-based, never hard-coded names: the
+//     post-info accessor is the no-arg Media method whose result
+//     has a no-arg method returning an object with exactly three
+//     no-arg Media accessors (the post model — both impls have
+//     exactly CU4/CU8/CYp, superclasses add none). Roles are
+//     assigned from the post model's Media FIELDS in declaration
+//     order [own, quoted, reposted] (dex-verified: X.1k9 A00/A01/A02,
+//     X.9nA A02/A03/A04; both superclasses hold no Media fields) and
+//     validated at runtime: the field holding the save Media itself
+//     is the own one; of the other two, the last in field order is
+//     the reposted one. Fields — unlike methods — are returned in
+//     declaration order by reflection, so this is the reliable
+//     signal; method order is deliberately NOT used (getMethods()
+//     order is not guaranteed, and the JVM test proved HotSpot
+//     shuffles it). If a future version changes the field count,
+//     the three accessors are used instead, same position logic.
+//     Methods are cached after first success.
+//   * Order in extractVideoUrls: direct Media -> reposted Media ->
+//     quoted Media -> nested fallback. The 60s dedup key stays the
+//     OUTER post's id, and the "no video" toast fires only when
+//     direct + reposted + quoted + nested are all empty. Fail-safe:
+//     a null post-info / post model / missing accessor behaves
+//     exactly as before (nested fallback, then toast).
+//
 // WATERMARK: the video_versions URLs are the same progressive MP4s
 // the in-app player fetches to play the post (the player plays the
 // raw file; the "Sponsored" label is a UI overlay, not burned in).
@@ -84,6 +148,7 @@ import java.io.FileOutputStream;
 import java.io.FileWriter;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.net.HttpURLConnection;
@@ -118,7 +183,8 @@ public class ThreadsVideoSave {
     private static final long DEDUP_WINDOW_MS = 60000;
 
     private static volatile ClassLoader loader;
-    private static volatile Class<?> mediaClass;
+    // Package-visible so the JVM tests can inject fake Media classes.
+    static volatile Class<?> mediaClass;
     private static volatile boolean inited;
     private static volatile boolean saveToggleInstalled;
     private static volatile boolean saveOpInstalled;
@@ -134,9 +200,31 @@ public class ThreadsVideoSave {
 
     // Media video accessors, resolved lazily (see header). Method
     // names come from ThreadsDexScan at runtime (457: AA8 / A8G).
-    private static volatile Method videoVersionsMethod;
-    private static volatile Method carouselMethod;
+    // Package-visible so the JVM tests can inject fakes.
+    static volatile Method videoVersionsMethod;
+    static volatile Method carouselMethod;
     private static volatile boolean accessorsResolved;
+
+    // Nested-Media fallback accessors (v3.34), resolved lazily by
+    // shape (see header): the single no-arg accessor returning a
+    // Media (457: A32, the carousel parent), plus any no-arg List
+    // accessor whose elements turn out to be Media instances at use
+    // time (457: only A8G = carousel_media, already handled as
+    // carousel — the scan still runs so a future version's List
+    // nesting is picked up). Package-visible so the JVM tests can
+    // reset/inject them.
+    static volatile boolean nestedMediaResolved;
+    static volatile Method nestedSingleAccessor;
+    static volatile List<Method> nestedListAccessors;
+
+    // Post-model bridge (repost/quote fix, v3.34) — see header.
+    // Discovered by shape on first use, then cached. Package-visible
+    // so the JVM tests can reset/inject them.
+    static volatile boolean postBridgeResolved;
+    static volatile boolean postBridgeScanLogged;
+    static volatile Method postInfoMethod;   // Media -> post-info (457: A35)
+    static volatile Method postModelMethod;  // post-info -> post model (457: Che)
+    static volatile List<Method> postMediaAccessors; // 3 no-arg Media methods on the model
 
     private static final AtomicBoolean SAVING = new AtomicBoolean(false);
 
@@ -517,7 +605,36 @@ public class ThreadsVideoSave {
 
     // ---------- URL extraction ----------
 
-    private static List<String> extractVideoUrls(Object media) {
+    // Full URL extraction for one post: the Media's own video_versions
+    // and carousel children first; if both are empty, the post-model
+    // bridge (reposted, then quoted); if that is empty too, one level
+    // of nested Media (v3.34 fallback — see header). Still empty means
+    // a true non-video post (the caller toasts "该帖子没有视频").
+    // Package-visible so the JVM tests can drive it with fake Medias.
+    static List<String> extractVideoUrls(Object media) {
+        List<String> urls = extractDirectVideoUrls(media);
+        if (!urls.isEmpty() || media == null) return urls;
+        urls = extractPostModelVideoUrls(media);
+        if (!urls.isEmpty()) return urls;
+        resolveNestedMediaAccessors();
+        List<Object> nested = extractNestedMedias(media, nestedSingleAccessor,
+                nestedListAccessors, mediaClass);
+        for (Object n : nested) {
+            if (urls.size() >= MAX_VIDEOS) break;
+            for (String u : extractDirectVideoUrls(n)) {
+                if (u != null && !urls.contains(u)) urls.add(u);
+            }
+        }
+        if (!urls.isEmpty()) {
+            log("save: video found via nested media (" + nested.size() + " nested)");
+        }
+        return urls;
+    }
+
+    // The Media's OWN videos: video_versions (best rendition) plus
+    // each carousel child's best rendition. No nesting is followed
+    // here — that is extractVideoUrls' job, one level up.
+    private static List<String> extractDirectVideoUrls(Object media) {
         List<String> urls = new ArrayList<String>();
         try {
             if (videoVersionsMethod != null) {
@@ -529,7 +646,7 @@ public class ThreadsVideoSave {
                 if (kids != null) {
                     for (Object kid : kids) {
                         if (kid == null || urls.size() >= MAX_VIDEOS) continue;
-                        if (!mediaClass.isInstance(kid)) continue;
+                        if (mediaClass == null || !mediaClass.isInstance(kid)) continue;
                         String best = pickBestRendition(asList(videoVersionsMethod.invoke(kid)));
                         if (best != null && !urls.contains(best)) urls.add(best);
                     }
@@ -539,6 +656,402 @@ public class ThreadsVideoSave {
             log("extractVideoUrls failed: " + t);
         }
         return urls;
+    }
+
+    // ---------- post-model bridge: reposted / quoted Media ----------
+
+    // Holder for one resolved bridge: the post-info object, the post
+    // model, and the model's three no-arg Media accessors in the
+    // order reflection returned them (dex order on the real app:
+    // own, quoted, reposted). Package-visible for the JVM tests.
+    static class PostBridge {
+        final Object postInfo;
+        final Object postModel;
+        final List<Method> mediaAccessors;
+        PostBridge(Object info, Object model, List<Method> accs) {
+            postInfo = info;
+            postModel = model;
+            mediaAccessors = accs;
+        }
+    }
+
+    // Resolve the post-model bridge for one Media: Media -> post-info
+    // -> post model. Cached Methods are reused when present; otherwise
+    // the chain is discovered by shape (see header). Returns null when
+    // the chain cannot be resolved for this Media (fail-safe: the
+    // caller falls through to the nested fallback). Never throws.
+    // Package-visible so the JVM tests can drive it with fake Medias.
+    static PostBridge resolvePostBridge(Object media) {
+        if (media == null || mediaClass == null) return null;
+        try {
+            if (postBridgeResolved && postInfoMethod != null
+                    && postModelMethod != null && postMediaAccessors != null) {
+                Object info = postInfoMethod.invoke(media);
+                if (info == null) return null;
+                Object model = postModelMethod.invoke(info);
+                if (model == null) return null;
+                return new PostBridge(info, model, postMediaAccessors);
+            }
+            return discoverPostBridge(media);
+        } catch (Throwable t) {
+            log("post model bridge failed: " + t);
+            return null;
+        }
+    }
+
+    // First-use discovery: scan the Media's no-arg methods for the
+    // post-info accessor — a method whose non-null result carries a
+    // no-arg method returning an object with exactly three no-arg
+    // Media accessors (the post model). On success the Methods are
+    // cached for later saves. A failed scan logs once (a text post's
+    // Media may simply have no post info; a later repost still
+    // retries the scan). Never throws.
+    private static PostBridge discoverPostBridge(Object media) {
+        for (Method cand : media.getClass().getMethods()) {
+            if (!isBridgeCandidate(cand, mediaClass)) continue;
+            Object info;
+            try {
+                info = cand.invoke(media);
+            } catch (Throwable ignored) {
+                continue;
+            }
+            if (info == null) continue;
+            for (Method modelCand : info.getClass().getMethods()) {
+                if (!isBridgeCandidate(modelCand, mediaClass)) continue;
+                Object model;
+                try {
+                    model = modelCand.invoke(info);
+                } catch (Throwable ignored) {
+                    continue;
+                }
+                if (model == null) continue;
+                List<Method> accs = findPostModelMediaAccessors(model);
+                if (accs == null) continue;
+                cand.setAccessible(true);
+                modelCand.setAccessible(true);
+                for (Method a : accs) a.setAccessible(true);
+                postInfoMethod = cand;
+                postModelMethod = modelCand;
+                postMediaAccessors = accs;
+                postBridgeResolved = true;
+                log("post model bridge: info=" + cand.getName()
+                        + " model=" + modelCand.getName()
+                        + " mediaAccessors=" + methodNames(accs));
+                return new PostBridge(info, model, accs);
+            }
+        }
+        if (!postBridgeScanLogged) {
+            postBridgeScanLogged = true;
+            log("post model bridge: not found on this Media");
+        }
+        return null;
+    }
+
+    // A bridge-candidate method: no-arg, instance, returns a model
+    // object (an app class, not a JDK type, not String/List/Media).
+    // Pure logic, JVM-testable.
+    static boolean isBridgeCandidate(Method m, Class<?> mediaCls) {
+        if (m == null) return false;
+        if (Modifier.isStatic(m.getModifiers())) return false;
+        if (m.isSynthetic()) return false;
+        if (m.getDeclaringClass() == Object.class) return false;
+        if (m.getParameterTypes().length != 0) return false;
+        Class<?> ret = m.getReturnType();
+        if (ret.isPrimitive() || ret.isArray() || ret.isEnum()) return false;
+        if (ret == String.class || ret == Object.class) return false;
+        if (ret == List.class || java.util.Collection.class.isAssignableFrom(ret)
+                || java.util.Map.class.isAssignableFrom(ret)) return false;
+        if (mediaCls != null && ret == mediaCls) return false;
+        if (ret.getName().startsWith("java.")) return false;
+        if (ret == Boolean.class || ret == Byte.class || ret == Character.class
+                || ret == Short.class || ret == Integer.class || ret == Long.class
+                || ret == Float.class || ret == Double.class) return false;
+        return true;
+    }
+
+    // The post model's no-arg Media accessors: exactly three are
+    // required (own, quoted, reposted — dex order). Any other count
+    // means "not the post model" (fail-safe). Pure logic, JVM-testable.
+    static List<Method> findPostModelMediaAccessors(Object postModel) {
+        if (postModel == null || mediaClass == null) return null;
+        List<Method> out = new ArrayList<Method>();
+        for (Method m : postModel.getClass().getMethods()) {
+            if (Modifier.isStatic(m.getModifiers())) continue;
+            if (m.isSynthetic()) continue;
+            if (m.getDeclaringClass() == Object.class) continue;
+            if (m.getParameterTypes().length != 0) continue;
+            if (m.getReturnType() != mediaClass) continue;
+            out.add(m);
+        }
+        return out.size() == 3 ? out : null;
+    }
+
+    // Same post Media: identical object, or the same stable media id
+    // (A7P). The id fallback matters because Pando may hand back a
+    // fresh wrapper for the same node. Never throws. Pure logic
+    // apart from reflection, JVM-testable.
+    static boolean sameMedia(Object a, Object b) {
+        if (a == null || b == null) return false;
+        if (a == b) return true;
+        try {
+            Method m = mediaIdMethod;
+            if (m != null) {
+                Object ia = m.invoke(a);
+                Object ib = m.invoke(b);
+                if (ia instanceof String && ib instanceof String
+                        && ((String) ia).length() > 0) {
+                    return ia.equals(ib);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    // The post model's Media-typed declared fields, in declaration
+    // order (impl class first, then superclasses). Fields — unlike
+    // methods — are returned in declaration order by reflection on
+    // both runtimes, so this order is the reliable role signal (see
+    // header). Pure logic, JVM-testable.
+    static List<Field> findPostModelMediaFields(Object postModel) {
+        List<Field> out = new ArrayList<Field>();
+        if (postModel == null || mediaClass == null) return out;
+        Class<?> c = postModel.getClass();
+        while (c != null && c != Object.class) {
+            for (Field f : c.getDeclaredFields()) {
+                if (f.getType() == mediaClass) {
+                    try {
+                        f.setAccessible(true);
+                    } catch (Throwable ignored) {
+                    }
+                    out.add(f);
+                }
+            }
+            c = c.getSuperclass();
+        }
+        return out;
+    }
+
+    // Split the post model's three Medias into reposted / quoted.
+    // Roles come from the Media FIELDS in declaration order (dex:
+    // own, quoted, reposted — X.1k9 A00/A01/A02, X.9nA A02/A03/A04;
+    // superclasses hold no Media fields). The field holding the save
+    // Media itself is the own one (identity, else the stable media
+    // id); of the other two, the one at the highest field position
+    // is the reposted one. If the field count is not three (a future
+    // version adds a Media field), the three Media accessors are
+    // used instead, same position logic, best effort. Method order
+    // is deliberately NOT used: getMethods() order is not
+    // guaranteed, and the JVM test proved HotSpot shuffles it.
+    // Returns {reposted, quoted}; either may be null. Pure logic
+    // apart from reflection, JVM-testable.
+    static Object[] resolveRepostedQuoted(PostBridge b, Object saveMedia) {
+        Object[] out = new Object[]{null, null};
+        if (b == null || b.postModel == null) return out;
+        List<Object> medias = new ArrayList<Object>();
+        List<Field> fields = findPostModelMediaFields(b.postModel);
+        if (fields.size() == 3) {
+            for (Field f : fields) {
+                Object v = null;
+                try {
+                    v = f.get(b.postModel);
+                } catch (Throwable ignored) {
+                }
+                medias.add(v);
+            }
+        } else if (b.mediaAccessors != null && b.mediaAccessors.size() == 3) {
+            for (Method m : b.mediaAccessors) {
+                Object v = null;
+                try {
+                    v = m.invoke(b.postModel);
+                } catch (Throwable ignored) {
+                }
+                medias.add(v);
+            }
+        } else {
+            return out;
+        }
+        int ownIdx = -1;
+        for (int i = 0; i < medias.size(); i++) {
+            Object v = medias.get(i);
+            if (v == null) continue;
+            if (sameMedia(v, saveMedia)) {
+                ownIdx = i;
+                break;
+            }
+        }
+        if (ownIdx < 0) ownIdx = 0; // order fallback: first is own
+        int repostedIdx = -1;
+        int quotedIdx = -1;
+        for (int i = medias.size() - 1; i >= 0; i--) {
+            if (i == ownIdx) continue;
+            if (repostedIdx < 0) repostedIdx = i;
+            else if (quotedIdx < 0) quotedIdx = i;
+        }
+        if (repostedIdx >= 0) out[0] = medias.get(repostedIdx);
+        if (quotedIdx >= 0) out[1] = medias.get(quotedIdx);
+        return out;
+    }
+
+    // Video URLs via the post-model bridge: the reposted Media first,
+    // then the quoted Media. Each is resolved with the same direct
+    // extraction (video_versions + carousel children). Logs which
+    // path fired. Package-visible so the JVM tests can drive it.
+    static List<String> extractPostModelVideoUrls(Object media) {
+        List<String> urls = new ArrayList<String>();
+        try {
+            PostBridge b = resolvePostBridge(media);
+            if (b == null) return urls;
+            Object[] rq = resolveRepostedQuoted(b, media);
+            Object reposted = rq[0];
+            Object quoted = rq[1];
+            if (reposted != null && reposted != media && !sameMedia(reposted, media)) {
+                for (String u : extractDirectVideoUrls(reposted)) {
+                    if (u != null && !urls.contains(u)) urls.add(u);
+                }
+                if (!urls.isEmpty()) {
+                    log("save: video found via reposted media");
+                    return urls;
+                }
+            }
+            if (quoted != null && quoted != media && !sameMedia(quoted, media)) {
+                for (String u : extractDirectVideoUrls(quoted)) {
+                    if (u != null && !urls.contains(u)) urls.add(u);
+                }
+                if (!urls.isEmpty()) {
+                    log("save: video found via quoted media");
+                    return urls;
+                }
+            }
+        } catch (Throwable t) {
+            log("post model bridge failed: " + t);
+        }
+        return urls;
+    }
+
+    private static String methodNames(List<Method> ms) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < ms.size(); i++) {
+            if (i > 0) sb.append(',');
+            sb.append(ms.get(i).getName());
+        }
+        return sb.toString();
+    }
+
+    // Shape of the single nested-Media accessor: no-arg, instance,
+    // returns the Media class itself. Exactly one match is required —
+    // zero or several means "no single nested accessor" (fail-safe:
+    // never guess between several). The known video/carousel
+    // accessors are excluded by identity. Pure logic, JVM-testable.
+    static Method findSingleNestedMediaAccessor(Class<?> mediaCls,
+            Method videoVersions, Method carousel) {
+        if (mediaCls == null) return null;
+        Method found = null;
+        for (Method m : mediaCls.getDeclaredMethods()) {
+            // Method instances from different reflective calls are
+            // not identical — compare by equals, never by ==.
+            if (m.equals(videoVersions) || m.equals(carousel)) continue;
+            if (Modifier.isStatic(m.getModifiers())) continue;
+            if (Modifier.isAbstract(m.getModifiers())) continue;
+            if (m.isSynthetic()) continue;
+            if (m.getDeclaringClass() == Object.class) continue;
+            if (m.getParameterTypes().length != 0) continue;
+            if (m.getReturnType() != mediaCls) continue;
+            if (found != null) return null; // ambiguous: do not guess
+            found = m;
+        }
+        return found;
+    }
+
+    // Shape of child-Media list accessors: no-arg, instance, returns
+    // List. Element types are NOT checked here (generics are erased);
+    // extractNestedMedias keeps only Media-typed elements at use
+    // time. The known video/carousel accessors are excluded by
+    // identity. Pure logic, JVM-testable.
+    static List<Method> findChildMediaListAccessors(Class<?> mediaCls,
+            Method videoVersions, Method carousel) {
+        List<Method> out = new ArrayList<Method>();
+        if (mediaCls == null) return out;
+        for (Method m : mediaCls.getDeclaredMethods()) {
+            // Method instances from different reflective calls are
+            // not identical — compare by equals, never by ==.
+            if (m.equals(videoVersions) || m.equals(carousel)) continue;
+            if (Modifier.isStatic(m.getModifiers())) continue;
+            if (Modifier.isAbstract(m.getModifiers())) continue;
+            if (m.isSynthetic()) continue;
+            if (m.getDeclaringClass() == Object.class) continue;
+            if (m.getParameterTypes().length != 0) continue;
+            if (m.getReturnType() != List.class) continue;
+            out.add(m);
+        }
+        return out;
+    }
+
+    // Resolve + cache the nested-Media accessors by shape (lazy; safe
+    // to call repeatedly; runs on the save thread). Never hard-codes
+    // obfuscated method names — a rename across Threads updates is
+    // tolerated as long as the shapes hold.
+    private static void resolveNestedMediaAccessors() {
+        if (nestedMediaResolved || mediaClass == null) return;
+        nestedMediaResolved = true;
+        try {
+            nestedSingleAccessor = findSingleNestedMediaAccessor(mediaClass,
+                    videoVersionsMethod, carouselMethod);
+            nestedListAccessors = findChildMediaListAccessors(mediaClass,
+                    videoVersionsMethod, carouselMethod);
+            log("nested media accessors: single="
+                    + (nestedSingleAccessor == null ? null : nestedSingleAccessor.getName())
+                    + " lists=" + nestedListAccessors.size());
+        } catch (Throwable t) {
+            log("nested media accessors failed: " + t);
+        }
+    }
+
+    // The nested Medias of one Media object, one level only: the
+    // single nested accessor (if any) plus the Media-typed elements
+    // of any child-Media list accessor. Self-references and
+    // duplicates are skipped, so a cyclic Media graph cannot loop.
+    // A List accessor whose elements are NOT Media instances is
+    // ignored (most List accessors on Media return stickers, users
+    // or strings — only Media elements count; Pando lists are
+    // homogeneous, so the first non-null element decides the list).
+    // Pure logic apart from reflection, JVM-testable.
+    static List<Object> extractNestedMedias(Object media, Method single,
+            List<Method> listAccessors, Class<?> mediaCls) {
+        List<Object> out = new ArrayList<Object>();
+        if (media == null || mediaCls == null) return out;
+        try {
+            if (single != null) {
+                Object n = single.invoke(media);
+                if (n != null && n != media && mediaCls.isInstance(n)) out.add(n);
+            }
+        } catch (Throwable ignored) {
+        }
+        if (listAccessors != null) {
+            for (Method m : listAccessors) {
+                if (m == null || out.size() >= MAX_VIDEOS) break;
+                try {
+                    List<?> kids = asList(m.invoke(media));
+                    if (kids == null || kids.isEmpty()) continue;
+                    Object probe = null;
+                    for (Object k : kids) {
+                        if (k != null) { probe = k; break; }
+                    }
+                    if (probe == null || !mediaCls.isInstance(probe)) continue;
+                    for (Object kid : kids) {
+                        if (kid == null || out.size() >= MAX_VIDEOS) continue;
+                        if (kid == media || !mediaCls.isInstance(kid)) continue;
+                        boolean dup = false;
+                        for (Object o : out) {
+                            if (o == kid) { dup = true; break; }
+                        }
+                        if (!dup) out.add(kid);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return out;
     }
 
     @SuppressWarnings("unchecked")

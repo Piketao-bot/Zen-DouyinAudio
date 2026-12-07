@@ -82,6 +82,34 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 // classifier bug was found — the samples prove ads simply never
 // reach the hooked paths).
 //
+// v3.34 (repost-video fallback + cache-read sampler):
+// (a) Track 1 found the repost video is NOT inside the top-level
+// Media: Media has exactly one no-arg Media accessor, A32() ->
+// "carousel_parent". Repost/quoted Medias live one level UP on the
+// Thread/Post model (interface X/8wq; CYp() = reposted post's Media,
+// CU8() = quoted post's Media). The first v3.34 build only added a
+// nested-Media fallback, so the william_maple0514 repost was still
+// expected to report "no video". SUPERSEDED in this same v3.34 by
+// the post-model bridge (ThreadsVideoSave header): Media.A35() ->
+// text_post_app_info -> Che() -> post model, the chain the app
+// itself uses on the save Media (X.9YX.A08) — no menu capture
+// needed; the repost is now resolved from the Media argument.
+// ThreadsVideoSave falls back one level to nested Media when the
+// top level has no video (shape-discovered, fail-safe, cycle-guarded;
+// covers carousel-parent nesting). 60s dedup key still the OUTER
+// post's id; "no video" toast only for true non-video posts.
+// (b) Track 2 proved with a proper instruction-width dex decode that
+// the 10 boundary methods are the COMPLETE set of feed-item-list
+// handlers (none missed), the warm feed is vended 1-2 items at a
+// time, and ads never pass any hooked path as X.5eY items — so NO
+// ad-blocking change ships in this build (no blind change). Instead
+// a READ-ONLY sampler on the cache read window
+// BarcelonaFeedCache.A07(int)->List (verified offline: the only
+// (int)->List method on that class; callers Cache.A09 and the
+// suspend read Cache.A0J) records what the UI actually displays,
+// settling whether ads sit in the cache list or are injected at
+// render time. See installCacheReadSampler for the decision rule.
+//
 // Layers (independent — losing one does not lose the rest):
 //  1. Feed boundary: runtime dex discovery finds List-taking methods
 //     that invoke the feed item's unit-type accessor (feed-cache batch
@@ -143,6 +171,11 @@ public final class ThreadsHook {
             new ConcurrentHashMap<String, AtomicInteger>();
     private static final AtomicInteger boundaryFireTotal = new AtomicInteger(0);
     private static final AtomicInteger pandoCalls = new AtomicInteger(0);
+    // v3.34 cache-read sampler counters (see installCacheReadSampler):
+    // reads of the feed window via BarcelonaFeedCache.A07(int)->List.
+    private static final AtomicInteger cacheReadCalls = new AtomicInteger(0);
+    private static final AtomicInteger cacheReadTotalItems = new AtomicInteger(0);
+    private static final AtomicBoolean cacheReadInstalled = new AtomicBoolean(false);
 
     // Views whose ad card was already hidden (main-thread use only).
     private static final WeakHashMap<View, Boolean> labelDone = new WeakHashMap<View, Boolean>();
@@ -477,6 +510,9 @@ public final class ThreadsHook {
         log("layers: boundary=" + boundaryInstalled + " pando=" + pandoInstalled
                 + " permalink=" + permalinkInstalled + " label=" + labelInstalled
                 + " savehook=" + ThreadsVideoSave.isSaveHookInstalled());
+        // v3.34: read-only sampler on the cache read window (see
+        // installCacheReadSampler) — diagnostic only, no filtering.
+        installCacheReadSampler();
         // Retry the video-download hook install in case the use-case
         // class was not loadable at init() time (init is idempotent).
         ThreadsVideoSave.init(appLoader);
@@ -586,6 +622,84 @@ public final class ThreadsHook {
         log("legacy boundary: installed " + installed + "/" + methods.size() + " hooks");
     }
 
+    // ---------- v3.34: cache-read sampler (diagnostic only) ----------
+    //
+    // v3.33 log proved ads bypass every hooked path: all 10 boundary
+    // methods fire but only ever see 1-2 organic THREAD items, and
+    // Pando classified 3200 lists with 0 removals. Offline dex research
+    // (FeedProbe, proper instruction-width decode) proved the 10 are
+    // the COMPLETE set of feed-item-list handlers — no batch method was
+    // missed — and in a warm session the feed is vended 1-2 items at a
+    // time. The one untested path is the cache READ window the UI
+    // actually displays: MainViewModel -> Orchestrator.A02(int) ->
+    // Cache.A0J(int) -> Cache.A07(int)->List. This sampler hooks that
+    // read (afterHookedMethod, READ-ONLY, no filtering, no behaviour
+    // change) and samples what the window contains, so the next log
+    // settles whether ads sit in the cache list or are injected at
+    // render time. Decision rule: samples showing unit=AD/AD4AD or
+    // ad4ad=true -> filter the A07 result in the next build (the
+    // classifier already handles it); all-THREAD samples while ads
+    // are still visible -> render-time injection, sample the row
+    // pipeline next.
+    //
+    // Discovery: BarcelonaFeedCache (unobfuscated in 457) must have
+    // exactly one (int)->List method (verified offline: A07, the only
+    // one; its callers are Cache.A09 and the suspend read Cache.A0J);
+    // otherwise nothing installs. A07 is private — Xposed can still
+    // hook it (findAndHookMethod uses getDeclaredMethods).
+    private static void installCacheReadSampler() {
+        if (!cacheReadInstalled.compareAndSet(false, true)) return;
+        try {
+            Class<?> cache = Class.forName(
+                    "com.instagram.barcelona.feed.data.cache.BarcelonaFeedCache",
+                    false, appLoader);
+            Method target = null;
+            for (Method m : cache.getDeclaredMethods()) {
+                if (m.getParameterTypes().length != 1) continue;
+                if (m.getParameterTypes()[0] != int.class) continue;
+                if (!List.class.isAssignableFrom(m.getReturnType())) continue;
+                if (target != null) {
+                    log("cache read sampler: ambiguous (int)->List methods,"
+                            + " not installing");
+                    return;
+                }
+                target = m;
+            }
+            if (target == null) {
+                log("cache read sampler: no (int)->List method, not installing");
+                return;
+            }
+            final String sig = "BarcelonaFeedCache." + target.getName() + "(int)->List";
+            hookWithParams(cache, target.getName(), new Class<?>[]{int.class},
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                int n = cacheReadCalls.incrementAndGet();
+                                Object res = param.getResult();
+                                if (!(res instanceof List)) return;
+                                List<?> list = (List<?>) res;
+                                cacheReadTotalItems.addAndGet(list.size());
+                                if (n <= 3 || n % 50 == 0) {
+                                    log("cache read: #" + n + " items=" + list.size());
+                                    int shown = 0;
+                                    for (Object item : list) {
+                                        if (shown >= 3) break;
+                                        log("cache read sample: "
+                                                + ThreadsAdCheck.describeItem(item));
+                                        shown++;
+                                    }
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+            log("cache read sampler installed: " + sig);
+        } catch (Throwable t) {
+            log("cache read sampler failed: " + t);
+        }
+    }
+
     // Short tag for a boundary candidate, e.g. "BarcelonaFeedCache.A01".
     private static String shortBoundaryTag(ThreadsDexScan.MethodRef m) {
         String c = m.className;
@@ -639,7 +753,9 @@ public final class ThreadsHook {
                         + " pandoCalls=" + pandoCalls.get()
                         + " pandoRemoved=" + pandoRemoved.get()
                         + " permalink=" + permalinkShort.get()
-                        + " labelHidden=" + labelHidden.get());
+                        + " labelHidden=" + labelHidden.get()
+                        + " cacheRead=" + cacheReadCalls.get()
+                        + " cacheItems=" + cacheReadTotalItems.get());
             }
         } catch (Throwable ignored) {
         }
