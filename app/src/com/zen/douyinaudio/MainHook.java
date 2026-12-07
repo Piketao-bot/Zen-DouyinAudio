@@ -45,6 +45,16 @@ public class MainHook implements IXposedHookLoadPackage {
             }
             return;
         }
+        // Threads translation: fully isolated branch, added 2026-12-07 (v3.27).
+        // Douyin/XHS code paths below are untouched; Threads runs in its own process.
+        if ("com.instagram.barcelona".equals(lpparam.packageName)) {
+            try {
+                ThreadsHook.init(lpparam);
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + "threads init failed: " + t);
+            }
+            return;
+        }
         if (!DOUYIN_PKG.equals(lpparam.packageName)) return;
         if (!lpparam.packageName.equals(lpparam.processName)) return;
         XposedBridge.log(TAG + "loaded into process " + lpparam.processName);

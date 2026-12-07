@@ -1,15 +1,16 @@
-# Zen — 抖音 / 小红书音频保存
+# Zen — 抖音 / 小红书 / Threads
 
-一个 LSPosed 模块，两个用途：
+一个 LSPosed 模块，三个用途：
 
 - **抖音**：复制链接，即自动把视频的原声音频保存下来。没有界面按钮，不用分享到第三方 App，复制完该干嘛干嘛，音频在后台存好。
 - **小红书**：分享面板里多一个「保存音频」按钮，点一下即把当前笔记的音频存下来（作者禁止保存的笔记也可以）。
+- **Threads**：长按帖子 → 复制文字，即弹出翻译（外文翻中文）。去广告功能正在重写，未包含在本版。
 
-An LSPosed module for Douyin (TikTok CN) and Xiaohongshu: copy a Douyin link to auto-save the original audio in the background; on Xiaohongshu, tap the added "Save Audio" button in the share panel.
+An LSPosed module for Douyin (TikTok CN), Xiaohongshu and Threads: auto-save Douyin audio in the background, save Xiaohongshu audio from the share panel, translate Threads posts.
 
 ## 说明
 
-- 本模块是作者**个人自用**的小工具，在作者本人的手机（Android 10 + 抖音 41 + 小红书 9.57.0 Google Play 版）上开发和测试，顺手公开出来，仅供学习交流。
+- 本模块是作者**个人自用**的小工具，在作者本人的手机（Android 10 + 抖音 41.3 + 小红书 9.57.0 Google Play 版 + Threads 457.0.0.57.74）上开发和测试，顺手公开出来，仅供学习交流。
 - **只保证在作者的手机上能跑**：其他机型、系统或抖音版本未做测试，用不了属于正常情况；作者没有你的设备，无法远程修复，请勿催更或要求适配。
 - **随缘更新**：不保证维护，提 Issue 不保证回复。
 - 下载的内容请仅限个人欣赏，尊重原作者版权，勿用于商业用途或二次传播。
@@ -33,13 +34,19 @@ An LSPosed module for Douyin (TikTok CN) and Xiaohongshu: copy a Douyin link to 
 - **进度可见**：保存时屏幕上有进度提示（百分比 + 预估剩余秒数），不用猜还要等多久
 - **清净**：自动屏蔽「截屏分享至」弹窗；自动屏蔽小红书的版本更新提示弹窗（建议同时在 Play 商店里关掉小红书的自动更新，把版本停在模块适配的版本上）
 
+### Threads 部分
+
+- **复制即翻译**：长按帖子 → 复制文字，自动弹出翻译窗口（原文 + 中文译文，可一键复制译文）
+- **谷歌免费接口**：无需 key、无需注册；帖子文字会发到谷歌翻译
+- **自动适配版本**：按系统剪贴板触发，不锁死 Threads 版本
+
 ## 安装
 
 1. 安装 APK
-2. 在 LSPosed 中启用本模块，作用域按需勾选 **抖音** 和/或 **小红书**
+2. 在 LSPosed 中启用本模块，作用域按需勾选 **抖音**、**小红书** 和/或 **Threads**
 3. **点一次桌面上的 Zen 图标**（看到「已激活」页面即可）——这一步不能省：未启动过的应用处于系统「已停止」状态，后台服务会被系统拒绝启动
 4. **国产 ROM 必看**：到 系统设置 → 应用管理 → Zen，打开 **自启动**，并把 **省电策略 / 电池优化** 设为 **无限制**。系统更新或模块更新后若保存突然失效，先检查这一项
-5. 强行停止一次抖音，重新打开
+5. 强行停止一次相关 App（抖音 / 小红书 / Threads），重新打开
 
 ## 使用
 
@@ -47,12 +54,15 @@ An LSPosed module for Douyin (TikTok CN) and Xiaohongshu: copy a Douyin link to 
 
 小红书：打开视频笔记 → 分享 → 点「Zen · 保存音频」。看到「音频已保存到 音乐/Xiaohongshu」即完成。
 
+Threads：打开帖子 → 长按 → 复制文字，弹出翻译窗口。
+
 ## 环境要求
 
 - Android 10（已在 Android 10 + LSPosed API 102 上实测；理论上支持 Android 6.0+）
 - LSPosed（或兼容 Xposed API 82+ 的框架）
 - 抖音（作用域包名 `com.ss.android.ugc.aweme`）
 - 小红书 9.57.0（Google Play 版，作用域包名 `com.xingin.xhs`；其他版本未测试）
+- Threads 457.0.0.57.74（作用域包名 `com.instagram.barcelona`；自动适配，不锁版本）
 
 ## 工作原理
 
@@ -62,6 +72,8 @@ An LSPosed module for Douyin (TikTok CN) and Xiaohongshu: copy a Douyin link to 
 4. 解码测量峰值/RMS → 计算增益并重编码（或无损直拷）→ 经 MediaStore 发布到 `Music/DouyinAudio`
 
 小红书部分：在分享面板注入按钮；点击后按文件密钥前缀把音频流绑定到当前笔记，下载后走同一套音量增强管线，经 MediaStore 发布到 `Music/Xiaohongshu`。全部处理均在本机完成。
+
+Threads 部分：拦截剪贴板写入（帖子「复制文字」走剪贴板），把文字发到谷歌免费翻译接口，弹窗显示原文与译文。
 
 ## 构建
 
@@ -76,7 +88,12 @@ bash build.sh   # 产物 build/Zen.apk
 
 ## 版本
 
-**v3.26**（当前版本）
+**v3.27**（当前版本）
+
+- 适配环境：新增 Threads 部分，适配 **Threads 457.0.0.57.74**；抖音 41.3、小红书 9.57.0 不变
+- **v3.27**：新增 Threads 翻译——长按帖子 → 复制文字，弹出原文与中文译文（谷歌免费接口，无需 key）；去广告功能正在重写，未包含在本版
+
+**v3.26**
 
 - 适配环境：小红书部分适配 **小红书 9.57.0（Google Play 版）**；抖音部分与 v2.3 相同，环境不变
 - **v3.26**：进度浮窗改为延迟显示——保存约 1.2 秒后仍未完成才亮出浮窗；短音频秒存完则全程不显示，只出「已保存」提示，不再闪眼
@@ -90,7 +107,7 @@ bash build.sh   # 产物 build/Zen.apk
 
 ## 免责声明
 
-1. **无隶属关系**：本项目与抖音（Douyin）、小红书（Xiaohongshu）及其运营方均无任何隶属、授权、赞助或合作关系；文中提及的「抖音 / Douyin」「小红书 / Xiaohongshu」名称仅为描述性引用，相关商标归其权利方所有。
+1. **无隶属关系**：本项目与抖音（Douyin）、小红书（Xiaohongshu）、Threads 及其运营方均无任何隶属、授权、赞助或合作关系；文中提及的「抖音 / Douyin」「小红书 / Xiaohongshu」「Threads」名称仅为描述性引用，相关商标归其权利方所有。
 2. **本地运行、不分发内容**：本模块仅在使用者自己的设备上本地运行，本项目不托管、不存储、不分发任何音频或视频内容。解析环节经由第三方公开接口完成，接口的可用性与合规性由相应服务提供方负责。
 3. **使用者责任**：使用者应确保自己有权保存所获取的内容，并遵守所在地法律法规及相关平台的服务条款；因下载、保存或传播内容引发的任何后果由使用者自行承担，作者不承担任何责任。
 4. **权利方联系**：如权利方认为本项目涉及侵权，请通过 GitHub Issue 与作者联系，核实后将第一时间处理（包括删除相关内容或下架本项目）。
