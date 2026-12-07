@@ -104,6 +104,18 @@ public final class ThreadsDexScan {
         // "carousel_media" (child media list). Or null when not found.
         public String mediaVideoVersionsMethod;
         public String mediaCarouselMethod;
+        // Save hook discovery (v3.33): the post ... menu's Save item
+        // funnels into SaveRepository; the toggle entry (void, 8
+        // params, Media at index 1, boolean last) and the save
+        // operation (Object, 10 params, Media at index 3, 4 Strings)
+        // are found by shape so a rename across versions is
+        // tolerated. mediaIdMethod is the no-arg String accessor on
+        // Media whose code references "logging_info_token" (457: A7P)
+        // — a stable per-post id for the 60s save dedup. The caller
+        // gates on exactly one candidate per target.
+        public final List<MethodRef> saveToggleCandidates = new ArrayList<MethodRef>();
+        public final List<MethodRef> saveOpCandidates = new ArrayList<MethodRef>();
+        public String mediaIdMethod;
         // Legacy v3.28 rules (fallback for older versions).
         public final List<MethodRef> legacyBoundary = new ArrayList<MethodRef>();
         public final List<MethodRef> legacyPermalink = new ArrayList<MethodRef>();
@@ -122,8 +134,10 @@ public final class ThreadsDexScan {
             "com.instagram.barcelona.permalink.adsusecase.PermalinkAdsUseCase";
     private static final String PERMALINK_MARKER = "threads_permalink_";
     private static final String MEDIA_CLASS = "com.instagram.feed.media.Media";
+    private static final String MEDIA_DESC = "Lcom/instagram/feed/media/Media;";
     private static final String VIDEO_VERSIONS_MARKER = "video_versions";
     private static final String CAROUSEL_MARKER = "carousel_media";
+    private static final String LOGGING_TOKEN_MARKER = "logging_info_token";
     private static final int MAX_DEX_FILES = 64;
     private static final int ACC_STATIC = 0x0008;
     private static final int ACC_INTERFACE = 0x0200;
@@ -316,6 +330,7 @@ public final class ThreadsDexScan {
         int sponsoredIdx = -1;
         int videoVersionsIdx = -1;
         int carouselIdx = -1;
+        int loggingTokenIdx = -1;
         for (int i = 0; i < t.strings.length; i++) {
             if (MARKER.equals(t.strings[i])) {
                 sponsoredIdx = i;
@@ -325,6 +340,9 @@ public final class ThreadsDexScan {
             }
             if (CAROUSEL_MARKER.equals(t.strings[i])) {
                 carouselIdx = i;
+            }
+            if (LOGGING_TOKEN_MARKER.equals(t.strings[i])) {
+                loggingTokenIdx = i;
             }
         }
         for (int ci = 0; ci < t.classDefsSize; ci++) {
@@ -363,6 +381,39 @@ public final class ThreadsDexScan {
                             && codeReferencesString(b, m.codeOff, carouselIdx)) {
                         r.mediaCarouselMethod = name;
                     }
+                }
+                // Save hook shapes (v3.33). Toggle entry: instance,
+                // void, 8 params, Media at 1, boolean last, 3 Strings
+                // at 4-6. Save operation: instance, Object, 10 params,
+                // Media at 3, 4 Strings at 5-8. The 9-param static
+                // unsave op must NOT match either (wrong count/static).
+                // Media id accessor: no-arg String method on Media
+                // whose code references "logging_info_token" (457:
+                // A7P; the only such method on Media).
+                if (MEDIA_CLASS.equals(className) && params.length == 0
+                        && "Ljava/lang/String;".equals(ret) && loggingTokenIdx >= 0
+                        && codeReferencesString(b, m.codeOff, loggingTokenIdx)) {
+                    if (r.mediaIdMethod == null) r.mediaIdMethod = name;
+                }
+                if (!isStatic && "V".equals(ret) && params.length == 8
+                        && MEDIA_DESC.equals(params[1]) && "Z".equals(params[7])
+                        && "Ljava/lang/String;".equals(params[4])
+                        && "Ljava/lang/String;".equals(params[5])
+                        && "Ljava/lang/String;".equals(params[6])
+                        && params[0].startsWith("L") && params[2].startsWith("L")
+                        && params[3].startsWith("L")) {
+                    r.saveToggleCandidates.add(new MethodRef(className, name,
+                            params, ret, new ArrayList<Integer>(), null));
+                }
+                if (!isStatic && OBJECT_TYPE.equals(ret) && params.length == 10
+                        && MEDIA_DESC.equals(params[3])
+                        && "Ljava/lang/String;".equals(params[5])
+                        && "Ljava/lang/String;".equals(params[6])
+                        && "Ljava/lang/String;".equals(params[7])
+                        && "Ljava/lang/String;".equals(params[8])
+                        && params[4].startsWith("L") && params[9].startsWith("L")) {
+                    r.saveOpCandidates.add(new MethodRef(className, name,
+                            params, ret, new ArrayList<Integer>(), null));
                 }
                 // Permalink A06: static (PermalinkAdsUseCase, List) ->
                 // void whose code references a "threads_permalink_" string.

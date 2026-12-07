@@ -161,6 +161,42 @@ public final class ThreadsAdCheck {
         return isAdUnitName(e.name()) || isAdUnitName(e.toString());
     }
 
+    // One-line description of a feed item for diagnostics: element
+    // class, unit-type enum name()/toString(), Ad4ad-field presence,
+    // and the classifier's verdict. Never throws; reuses the cached
+    // accessor, so it is cheap enough to call on sampled items only.
+    // (v3.32: answers "ad items present but unrecognised?" on-device.
+    // A sample showing unit=AD/AD but isAd=false would be a definite
+    // classifier bug; unit=THREAD isAd=false is organic.)
+    public static String describeItem(Object item) {
+        if (item == null) return "null";
+        try {
+            String cls = item.getClass().getSimpleName();
+            String unit = "?";
+            try {
+                Accessor a = accessorFor(item.getClass());
+                if (a != NONE) {
+                    Enum<?> e = a.unitEnum(item);
+                    if (e != null) unit = e.name() + "/" + e.toString();
+                }
+            } catch (Throwable ignored) {
+            }
+            boolean ad4ad = false;
+            try {
+                ad4ad = hasAd4adField(item);
+            } catch (Throwable ignored) {
+            }
+            boolean ad = false;
+            try {
+                ad = isAd(item);
+            } catch (Throwable ignored) {
+            }
+            return "cls=" + cls + " unit=" + unit + " ad4ad=" + ad4ad + " isAd=" + ad;
+        } catch (Throwable t) {
+            return "describe failed: " + t;
+        }
+    }
+
     // New list minus ad items (null-safe; never throws).
     public static List<Object> filterAds(List<?> in) {
         List<Object> out = new ArrayList<Object>();

@@ -1,19 +1,29 @@
 // Threads video download (v3.30). Separate hook class; Douyin and
 // Xiaohongshu code untouched.
 //
-// TRIGGER — "Copy link" (share sheet or the post's ... menu), NOT a
-// button injected into the share sheet: Threads' share sheet is
-// Compose (PostShareSheetViewModel / PostShareSheetItem), there is no
-// Dialog/View hierarchy to inject into, and "Copy link" has no dex
-// const-string (labels come from resources, like "Sponsored").
-// The hookable point is the copy-link use case itself:
-//   com.instagram.barcelona.share.usecase.CopyToClipboardUseCase
-//   A00(Context, ..., Media, ..., String x5, ..., boolean x3) -> Object
-// (457; class name unobfuscated, single method taking a Media param).
-// Hooking it gives the exact post's Media — no shortcode decoding,
-// no feed-pool binding. Copying a link on a video post downloads the
-// video; on a text/image post the hook is a silent no-op (the copy
-// itself proceeds normally — the hook never blocks or alters it).
+// TRIGGER (v3.33) — the post ... menu's "Save" item, NOT "Copy link"
+// and NOT an injected button. The menu's Save funnels into
+// com.instagram.barcelona.save.data.SaveRepository (457, class name
+// unobfuscated): the toggle entry A0O (instance, void) starts the
+// save coroutine, and the save operation A0N (instance, 10 params,
+// returns Boolean) does the work. BOTH are hooked by shape (never
+// hard-coded names) and BOTH are replaced: the toggle entry is void
+// so blocking it is trivially safe; the save op returns Boolean —
+// its callers unbox the result (check-cast + booleanValue), so the
+// replacement value MUST be Boolean.FALSE, never null (null would
+// NPE in the folder-assignment path; FALSE makes it exit cleanly).
+// The bookmark function is REPLACED, not preserved (user: "I don't
+// need collections"): tapping Save downloads the video and never
+// bookmarks, never opens a folder sheet. On a text/image post the
+// tap toasts "该帖子没有视频". "Copy link" is plain copy again
+// (its hook was removed in v3.33).
+//
+// Hooking either point gives the exact post's Media — no shortcode
+// decoding, no feed-pool binding. A 60s per-post dedup stops the
+// two hooks (and a later folder-confirm) from saving the same post
+// twice; the dedup key is the Media id accessor (scan-discovered
+// by the "logging_info_token" marker, 457: A7P), else the shortcode,
+// else the Media object's identity hash.
 //
 // VIDEO URL STRUCTURE (verified against the real 457 dex, offline):
 //   Media = com.instagram.feed.media.Media (unobfuscated, Pando-backed)
@@ -95,19 +105,30 @@ public class ThreadsVideoSave {
 
     private static final String TAG = "ZenThreads: ";
     private static final String MEDIA_CLASS = "com.instagram.feed.media.Media";
-    private static final String COPY_LINK_CLASS =
-            "com.instagram.barcelona.share.usecase.CopyToClipboardUseCase";
+    // The ... menu's Save item funnels into this class (457: name
+    // unobfuscated). Hooked by shape, never by obfuscated method name.
+    private static final String SAVE_REPO_CLASS =
+            "com.instagram.barcelona.save.data.SaveRepository";
     private static final String DIAG_FILE = "ZenThreadsDiag.txt";
     private static final String REL_DIR = "Movies/Threads";
     private static final int MAX_VIDEOS = 10;
+    // Per-post dedup window: one tap can reach both save hooks, and a
+    // folder-confirm could reach the save op again — same post saves
+    // at most once per window (mirrors the Douyin 15s rule, widened).
+    private static final long DEDUP_WINDOW_MS = 60000;
 
     private static volatile ClassLoader loader;
     private static volatile Class<?> mediaClass;
     private static volatile boolean inited;
-    private static volatile boolean copyLinkInstalled;
+    private static volatile boolean saveToggleInstalled;
+    private static volatile boolean saveOpInstalled;
 
-    static boolean isCopyLinkInstalled() {
-        return copyLinkInstalled;
+    // Which Context source supplied the app Context first (diag only).
+    private static final java.util.concurrent.atomic.AtomicBoolean contextSourceLogged =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    static boolean isSaveHookInstalled() {
+        return saveToggleInstalled || saveOpInstalled;
     }
     private static volatile Activity lastActivity;
 
@@ -130,7 +151,7 @@ public class ThreadsVideoSave {
             inited = true;
             hookActivityResume();
         }
-        if (!copyLinkInstalled) installCopyLinkHook();
+        installSaveHook();
     }
 
     private static void hookActivityResume() {
@@ -149,89 +170,318 @@ public class ThreadsVideoSave {
         }
     }
 
-    // ---------- trigger: CopyToClipboardUseCase ----------
+    // ---------- trigger: the ... menu's Save item (v3.33) ----------
 
-    private static void installCopyLinkHook() {
+    // Media id accessor, resolved lazily from the dex scan (method
+    // name from the "logging_info_token" marker, 457: A7P). A stable
+    // per-post id string for the dedup key; may stay null (dedup
+    // then falls back to shortcode / object identity). Package-visible
+    // so the JVM tests can inject a fake.
+    static volatile Method mediaIdMethod;
+
+    // Per-post dedup: key -> timestamp of the last save request.
+    private static final java.util.concurrent.ConcurrentHashMap<String, Long> recentSaves =
+            new java.util.concurrent.ConcurrentHashMap<String, Long>();
+
+    // Toggle entry shape (457: A0O): instance, void, 8 params, Media
+    // at index 1, boolean last, 3 Strings at 4-6. Pure logic,
+    // JVM-testable.
+    static boolean isSaveToggleShape(Method m, Class<?> mediaCls) {
+        if (m == null || mediaCls == null) return false;
+        if (Modifier.isStatic(m.getModifiers())) return false;
+        if (m.getReturnType() != void.class) return false;
+        Class<?>[] p = m.getParameterTypes();
+        if (p.length != 8) return false;
+        if (p[1] != mediaCls) return false;
+        if (p[7] != boolean.class) return false;
+        if (p[4] != String.class || p[5] != String.class
+                || p[6] != String.class) return false;
+        return true;
+    }
+
+    // Save operation shape (457: A0N): instance (NOT static — the
+    // research brief said static, the dex proves otherwise), Object,
+    // 10 params, Media at index 3, 4 Strings at 5-8. The 9-param
+    // static unsave op (A00, Media at 4) must NOT match: wrong count
+    // and static. Pure logic, JVM-testable.
+    static boolean isSaveOpShape(Method m, Class<?> mediaCls) {
+        if (m == null || mediaCls == null) return false;
+        if (Modifier.isStatic(m.getModifiers())) return false;
+        if (m.getReturnType() != Object.class) return false;
+        Class<?>[] p = m.getParameterTypes();
+        if (p.length != 10) return false;
+        if (p[3] != mediaCls) return false;
+        if (p[5] != String.class || p[6] != String.class
+                || p[7] != String.class || p[8] != String.class) return false;
+        return true;
+    }
+
+    // Install both save hooks (idempotent per target; safe to retry
+    // from discovery completion). Discovery is shape-based: the
+    // SaveRepository class by name first, else the dex scan's
+    // shape-discovered candidates (covers a future version where the
+    // class name is obfuscated). Exactly one shape match per target
+    // is required — ambiguity means "do not install that target".
+    private static void installSaveHook() {
         try {
-            Class<?> useCase = Class.forName(COPY_LINK_CLASS, false, loader);
-            mediaClass = Class.forName(MEDIA_CLASS, false, loader);
-            // Find the method that takes the post's Media: exact-type
-            // match first; assignable-from as a fallback. Exactly one
-            // match is required — ambiguity means "do not install".
-            Method target = findMediaMethod(useCase, true);
-            if (target == null) target = findMediaMethod(useCase, false);
-            if (target == null) {
-                log("copy-link: no Media method on " + COPY_LINK_CLASS);
+            Class<?> repo = null;
+            try {
+                repo = Class.forName(SAVE_REPO_CLASS, false, loader);
+            } catch (Throwable ignored) {
+            }
+            if (repo == null) {
+                String fromScan = scanSaveRepoClassName();
+                if (fromScan != null) {
+                    try {
+                        repo = Class.forName(fromScan, false, loader);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+            if (repo == null) {
+                log("save hook: SaveRepository class not found");
                 return;
             }
-            final Method hookMethod = target;
-            // v3.31: do NOT call findAndHookMethod(useCase, name,
-            // getParameterTypes(), hook) — javac packs the Class[]
-            // plus the hook into Object[]{Class[], hook} and
-            // XposedHelpers then rejects the array as a parameter
-            // type (v3.30 on-device failure). ThreadsHook.hookWithParams
-            // passes one combined Object[] instead.
-            ThreadsHook.hookWithParams(useCase, hookMethod.getName(),
-                    hookMethod.getParameterTypes(), new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) {
-                    onCopyLink(param);
+            if (mediaClass == null) {
+                try {
+                    mediaClass = Class.forName(MEDIA_CLASS, false, loader);
+                } catch (Throwable t) {
+                    log("save hook: Media class not found: " + t);
+                    return;
                 }
-            });
-            copyLinkInstalled = true;
-            log("copy-link hook installed: " + hookMethod.getName()
-                    + " (" + hookMethod.getParameterTypes().length + " args)");
-        } catch (Throwable t) {
-            log("copy-link hook failed: " + t);
-        }
-    }
-
-    private static Method findMediaMethod(Class<?> useCase, boolean exact) {
-        Method found = null;
-        for (Method m : useCase.getDeclaredMethods()) {
-            if (Modifier.isStatic(m.getModifiers())) continue;
-            for (Class<?> p : m.getParameterTypes()) {
-                boolean match = exact ? p == mediaClass : p.isAssignableFrom(mediaClass);
-                if (!match) continue;
-                if (found != null) return null; // ambiguous
-                found = m;
             }
+            resolveMediaIdMethod();
+            Method toggle = null;
+            Method op = null;
+            for (Method m : repo.getDeclaredMethods()) {
+                if (toggle == null && isSaveToggleShape(m, mediaClass)) toggle = m;
+                if (op == null && isSaveOpShape(m, mediaClass)) op = m;
+            }
+            // Ambiguity guard: if a second method matches a shape,
+            // skip that target (fail-safe). Reflection has no cheap
+            // "find all" here, so re-scan for a second match.
+            if (toggle != null && hasSecondMatch(repo, true)) {
+                log("save toggle: ambiguous, not installing");
+                toggle = null;
+            }
+            if (op != null && hasSecondMatch(repo, false)) {
+                log("save op: ambiguous, not installing");
+                op = null;
+            }
+            if (toggle != null && !saveToggleInstalled) {
+                final Method hookMethod = toggle;
+                // v3.31: pass one combined Object[] (see hookWithParams).
+                ThreadsHook.hookWithParams(repo, hookMethod.getName(),
+                        hookMethod.getParameterTypes(), new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        // The toggle entry is void: replacing it is
+                        // trivially safe, and it stops the save
+                        // coroutine (and any folder sheet) from ever
+                        // starting. Download first, then block.
+                        if (onSaveTap(param, 1)) {
+                            param.setResult(null);
+                        }
+                    }
+                });
+                saveToggleInstalled = true;
+                log("save toggle installed: " + methodSig(repo, hookMethod));
+            } else if (toggle == null && !saveToggleInstalled) {
+                log("save toggle: no match on " + repo.getName());
+            }
+            if (op != null && !saveOpInstalled) {
+                final Method hookMethod = op;
+                ThreadsHook.hookWithParams(repo, hookMethod.getName(),
+                        hookMethod.getParameterTypes(), new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        // Backup for any path reaching the save op
+                        // without the toggle entry (e.g. a folder
+                        // confirm). The op returns Boolean and its
+                        // callers unbox it (check-cast + booleanValue)
+                        // — the replacement MUST be Boolean.FALSE,
+                        // never null (null NPEs in the folder path;
+                        // FALSE makes it exit cleanly as "failed").
+                        // The toggle caller discards the result after
+                        // the COROUTINE_SUSPENDED check, so FALSE is
+                        // safe there too.
+                        if (onSaveTap(param, 3)) {
+                            param.setResult(Boolean.FALSE);
+                        }
+                    }
+                });
+                saveOpInstalled = true;
+                log("save hook installed: " + methodSig(repo, hookMethod));
+            } else if (op == null && !saveOpInstalled) {
+                log("save op: no match on " + repo.getName());
+            }
+        } catch (Throwable t) {
+            log("save hook failed: " + t);
         }
-        return found;
     }
 
-    private static void onCopyLink(XC_MethodHook.MethodHookParam param) {
+    private static boolean hasSecondMatch(Class<?> repo, boolean toggle) {
+        int count = 0;
+        for (Method m : repo.getDeclaredMethods()) {
+            boolean hit = toggle ? isSaveToggleShape(m, mediaClass)
+                    : isSaveOpShape(m, mediaClass);
+            if (hit && ++count > 1) return true;
+        }
+        return false;
+    }
+
+    private static String methodSig(Class<?> repo, Method m) {
+        StringBuilder sb = new StringBuilder(repo.getName());
+        sb.append('.').append(m.getName()).append('(');
+        Class<?>[] p = m.getParameterTypes();
+        for (int i = 0; i < p.length; i++) {
+            if (i > 0) sb.append(',');
+            sb.append(p[i].getSimpleName());
+        }
+        sb.append(")->").append(m.getReturnType().getSimpleName());
+        return sb.toString();
+    }
+
+    // Class name for SaveRepository from the dex scan's shape
+    // candidates (null when the scan found none, or ambiguous).
+    private static String scanSaveRepoClassName() {
         try {
-            Object media = null;
+            ThreadsDexScan.Result r = ThreadsHook.scanResult;
+            if (r == null) return null;
+            String cls = null;
+            if (r.saveToggleCandidates.size() == 1) {
+                cls = r.saveToggleCandidates.get(0).className;
+            }
+            if (r.saveOpCandidates.size() == 1) {
+                String opCls = r.saveOpCandidates.get(0).className;
+                if (cls == null) cls = opCls;
+                else if (!cls.equals(opCls)) return null; // disagree
+            }
+            return cls;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static void resolveMediaIdMethod() {
+        if (mediaIdMethod != null) return;
+        try {
+            ThreadsDexScan.Result r = ThreadsHook.scanResult;
+            if (r == null || r.mediaIdMethod == null) return;
+            Method m = mediaClass.getDeclaredMethod(r.mediaIdMethod);
+            if (m.getParameterTypes().length == 0
+                    && m.getReturnType() == String.class) {
+                m.setAccessible(true);
+                mediaIdMethod = m;
+                log("media id accessor: " + r.mediaIdMethod);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    // Shared tap handler for both save hooks. Extracts the post's
+    // Media (at the given param index) and any shortcode candidates
+    // from the String args, then requests the download. Returns true
+    // when the tap was handled (caller blocks the original method);
+    // false when there is no Media arg (let the original run — stock
+    // behaviour for a call the hook cannot interpret).
+    private static boolean onSaveTap(XC_MethodHook.MethodHookParam param, int mediaIndex) {
+        try {
+            if (param.args == null || mediaIndex >= param.args.length) return false;
+            Object media = param.args[mediaIndex];
+            if (media == null || !mediaClass.isInstance(media)) {
+                log("save fired but no Media arg");
+                return false;
+            }
             String shortcode = null;
             for (Object a : param.args) {
-                if (a == null) continue;
-                if (media == null && mediaClass.isInstance(a)) media = a;
-                if (a instanceof String) {
-                    String sc = extractShortcode((String) a);
-                    if (sc != null) shortcode = sc;
-                }
+                if (!(a instanceof String)) continue;
+                String sc = extractShortcode((String) a);
+                if (sc != null) shortcode = sc;
             }
-            if (media == null) {
-                log("copy-link fired but no Media arg");
+            requestSave(media, shortcode);
+            return true;
+        } catch (Throwable t) {
+            log("save tap error: " + t);
+            return false;
+        }
+    }
+
+    // Dedup gate + save entry. A repeat tap on the same post within
+    // the window is silently skipped (the first tap already saved or
+    // is saving it). The key is recorded only when a real download
+    // starts (inside startSave), so no-video posts are NOT recorded
+    // and every tap on them still toasts "该帖子没有视频".
+    private static void requestSave(Object media, String shortcode) {
+        try {
+            String key = computeDedupKey(media, shortcode);
+            if (key != null && isRecentlySaved(key, System.currentTimeMillis())) {
+                log("save skipped: already saved");
                 return;
             }
-            log("copy-link fired, shortcode=" + shortcode);
-            startSave(media, shortcode);
+            startSave(media, shortcode, key);
         } catch (Throwable t) {
-            log("copy-link error: " + t);
+            log("requestSave error: " + t);
         }
+    }
+
+    // True when this key was recorded within the dedup window.
+    // Expired entries are pruned on each check. Pure logic apart
+    // from the clock, JVM-testable.
+    static boolean isRecentlySaved(String key, long nowMs) {
+        if (key == null) return false;
+        Long prev = recentSaves.get(key);
+        java.util.Iterator<java.util.Map.Entry<String, Long>> it =
+                recentSaves.entrySet().iterator();
+        while (it.hasNext()) {
+            java.util.Map.Entry<String, Long> e = it.next();
+            if (nowMs - e.getValue().longValue() >= DEDUP_WINDOW_MS) it.remove();
+        }
+        return prev != null && nowMs - prev.longValue() < DEDUP_WINDOW_MS;
+    }
+
+    static void recordDedup(String key, long nowMs) {
+        if (key == null) return;
+        recentSaves.put(key, Long.valueOf(nowMs));
+    }
+
+    // Dedup key for a post, best source first: the Media id accessor
+    // (stable per post), the shortcode from a URL arg, else the
+    // Media object's identity (same instance across repeat taps on
+    // one post in a session). Never throws.
+    static String computeDedupKey(Object media, String shortcode) {
+        try {
+            Method m = mediaIdMethod;
+            if (m != null && media != null) {
+                Object v = m.invoke(media);
+                if (v instanceof String && ((String) v).length() > 0) {
+                    return "id:" + v;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        if (shortcode != null) return "sc:" + shortcode;
+        if (media != null) return "obj:" + System.identityHashCode(media);
+        return null;
     }
 
     // Post URL forms: www.threads.net/@user/post/<shortcode>[/slug],
-    // threads.net/t/<shortcode>. Pure logic, JVM-testable.
+    // threads.net/t/<shortcode>, threads.com variants. Query strings
+    // and fragments are stripped first; a bare "/post/<shortcode>"
+    // path (no host) also matches. Pure logic, JVM-testable.
     static String extractShortcode(String s) {
         if (s == null) return null;
-        Matcher m = Pattern.compile("threads\\.net/(?:[^/]+/)?post/([A-Za-z0-9_-]{4,64})")
+        int q = s.indexOf('?');
+        if (q >= 0) s = s.substring(0, q);
+        int h = s.indexOf('#');
+        if (h >= 0) s = s.substring(0, h);
+        Matcher m = Pattern.compile("(?:threads\\.net|threads\\.com)/(?:[^/]+/)?post/([A-Za-z0-9_-]{4,64})")
                 .matcher(s);
         if (m.find()) return m.group(1);
-        Matcher m2 = Pattern.compile("threads\\.net/t/([A-Za-z0-9_-]{4,64})").matcher(s);
+        Matcher m2 = Pattern.compile("(?:threads\\.net|threads\\.com)/t/([A-Za-z0-9_-]{4,64})").matcher(s);
         if (m2.find()) return m2.group(1);
+        Matcher m3 = Pattern.compile("/post/([A-Za-z0-9_-]{4,64})").matcher(s);
+        if (m3.find()) return m3.group(1);
         return null;
     }
 
@@ -378,17 +628,22 @@ public class ThreadsVideoSave {
         return best >= 0 ? best * 1000L + index : index;
     }
 
+    // Threads_<shortcode>_<ts>.mp4; without a shortcode the name is
+    // timestamp-only (Threads_<ts>.mp4) — never null, never "null".
+    // Carousel videos add _<n> before the timestamp. (The url
+    // parameter is kept for signature stability; the name no longer
+    // depends on it.)
     static String buildFilename(String shortcode, String url, int index) {
-        String id = shortcode != null ? shortcode
-                : Integer.toHexString(url == null ? 0 : url.hashCode());
-        String suffix = index > 0 ? "_" + index : "";
         String ts = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
-        return "Threads_" + id + suffix + "_" + ts + ".mp4";
+        String suffix = index > 0 ? "_" + index : "";
+        if (shortcode != null) return "Threads_" + shortcode + suffix + "_" + ts + ".mp4";
+        return "Threads_" + ts + suffix + ".mp4";
     }
 
     // ---------- save pipeline ----------
 
-    private static void startSave(final Object media, final String shortcode) {
+    private static void startSave(final Object media, final String shortcode,
+                              final String dedupKey) {
         if (!SAVING.compareAndSet(false, true)) {
             toast("Zen：上一个视频还在保存，等它完成再点");
             return;
@@ -401,12 +656,24 @@ public class ThreadsVideoSave {
                     resolveMediaAccessors();
                     List<String> urls = extractVideoUrls(media);
                     if (urls.isEmpty()) {
-                        // Text/image post: nothing to save, and the
-                        // link copy itself already went through.
+                        // Text/image post: nothing to save — and the
+                        // tap is visibly acknowledged (v3.33: the menu
+                        // Save is the download trigger now, so a
+                        // silent skip would look broken). The dedup
+                        // key is NOT recorded, so repeat taps re-toast.
                         hideProgress();
                         log("save skipped: no video in this post (shortcode=" + shortcode + ")");
+                        toast("Zen：该帖子没有视频");
                         return;
                     }
+                    if (dedupKey != null) {
+                        // Record now (a real download is starting), so
+                        // a second hook firing for the same tap — or a
+                        // later folder-confirm — is deduped even if
+                        // the first save is still running.
+                        recordDedup(dedupKey, System.currentTimeMillis());
+                    }
+                    log("save fired, shortcode=" + shortcode);
                     log("save: " + urls.size() + " video(s), shortcode=" + shortcode);
                     Context ctx = appContext();
                     if (ctx == null) throw new Exception("no app context");
@@ -670,12 +937,60 @@ public class ThreadsVideoSave {
         });
     }
 
+    // v3.32: resolve the app Context from several sources, in order.
+    // AndroidAppHelper.currentApplication() alone returned null in the
+    // Threads process on-device (v3.31 save failed "no app context"
+    // even though discovery — which also tries the ActivityThread
+    // fallback — worked). First source: the Application object
+    // captured directly by ThreadsHook's attach/onCreate hook
+    // (guaranteed non-null, no reflection, no hidden-API risk).
+    // Second: the last resumed Activity (an Activity IS a Context).
+    // Then the two Xposed-helper routes (same as MainHook/ThreadsHook).
+    // The winning source is logged once to the diag.
     private static Context appContext() {
+        Context c = null;
+        String src = null;
         try {
-            return de.robv.android.xposed.AndroidAppHelper.currentApplication();
-        } catch (Throwable t) {
-            return null;
+            c = ThreadsHook.capturedAppContext();
+            if (c != null) src = "Application.onCreate";
+        } catch (Throwable ignored) {
         }
+        if (c == null) {
+            try {
+                Activity a = lastActivity;
+                if (a != null) {
+                    c = a.getApplicationContext();
+                    if (c != null) src = "lastActivity";
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (c == null) {
+            try {
+                android.app.Application app =
+                        de.robv.android.xposed.AndroidAppHelper.currentApplication();
+                if (app != null) {
+                    c = app;
+                    src = "AndroidAppHelper";
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (c == null) {
+            try {
+                Class<?> at = Class.forName("android.app.ActivityThread");
+                Object app = XposedHelpers.callStaticMethod(at, "currentApplication");
+                if (app instanceof Context) {
+                    c = (Context) app;
+                    src = "ActivityThread";
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (c != null && contextSourceLogged.compareAndSet(false, true)) {
+            log("app context via " + src);
+        }
+        return c;
     }
 
     static void log(String line) {
