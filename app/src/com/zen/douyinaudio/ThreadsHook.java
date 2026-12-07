@@ -33,21 +33,33 @@ import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
-// Threads ad-blocking (v3.28), clean-room reimplementation in plain Java
+// Threads ad-blocking (v3.29), clean-room reimplementation in plain Java
 // per threads-design.md. Fully isolated from Douyin/XHS code: MainHook
 // dispatches here only for com.instagram.barcelona.
 //
+// v3.29: rewritten after offline analysis of the real Threads 457 dex.
+// v3.28 failed on-device because its discovery rules did not match 457:
+// the dex class_data index is per-list (v3.28 accumulated across
+// direct+virtual methods, misattributing most virtual methods), the
+// 16-dex cap truncated the scan, no exact "Sponsored" string exists, no
+// (int, int, List) method exists, and the feed item's unit-type enum has
+// obfuscated constant names. The new discovery finds the feed item union
+// class by its Ad4adDictImpl field anchor, then the batch methods that
+// invoke its unit-type accessor; the classifier checks the enum's name()
+// AND toString(), uppercased.
+//
 // Layers (independent — losing one does not lose the rest):
-//  1. Feed boundary: runtime dex discovery finds methods (int, int, List)
-//     -> non-void whose code references the "Sponsored" string; installed
-//     only on 1-8 matches, else nothing broad. The List argument is
-//     sanitized before and after the call.
+//  1. Feed boundary: runtime dex discovery finds List-taking methods
+//     that invoke the feed item's unit-type accessor (feed-cache batch
+//     methods first). The List arguments are sanitized before and after
+//     the call; a List result is filtered too.
 //  2. Pando: com.facebook.pando.TreeJNI List accessors (shape-selected:
 //     returns List, non-abstract, non-native) have ad items removed from
-//     the returned list.
-//  3. Permalink: the single static method (OwnClass) -> Object (the
-//     reply-ads fetch use case) is short-circuited so no request is sent;
-//     installed only on exactly one match.
+//     the returned list. Items here are raw trees, so the classifier
+//     probes them by Pando field name.
+//  3. Permalink: the (UseCase, List) step of PermalinkAdsUseCase that
+//     validates/places reply-ad candidates gets its candidate list
+//     replaced with an empty list, so no reply ad is placed.
 //  4. Rendered label: a TextView whose text is exactly "Sponsored" or
 //     "Ad" gets its feed card collapsed (inert on Compose builds).
 //
@@ -62,6 +74,7 @@ public final class ThreadsHook {
     private static final String THREADS_PKG = "com.instagram.barcelona";
     private static final String PANDO_CLASS = "com.facebook.pando.TreeJNI";
     private static final int MAX_BOUNDARY_MATCHES = 8;
+    private static final int MAX_BOUNDARY_INSTALLS = 4;
     private static final int[] RETRY_DELAYS_MS = {250, 1000, 3000};
     private static final int MAX_DISCOVERY_ATTEMPTS = 4; // 1 + 3 retries
 
@@ -200,27 +213,48 @@ public final class ThreadsHook {
         try {
             ThreadsDexScan.Result r = ThreadsDexScan.scanApk(apkPaths(appContext()));
             log("dex scan attempt " + attempt + ": " + r.dexFiles + " dex, "
-                    + r.classes + " classes, " + r.methods + " methods, boundary="
-                    + r.boundary.size() + ", permalink=" + r.permalink.size()
+                    + r.classes + " classes, " + r.methods + " methods"
+                    + ", feedItem=" + r.feedItemClass
+                    + ", accessors=" + r.unitTypeAccessors.size()
+                    + ", boundary=" + r.boundary.size()
+                    + ", permalinkA06=" + (r.permalinkA06 != null)
+                    + ", legacyBoundary=" + r.legacyBoundary.size()
+                    + ", legacyPermalink=" + r.legacyPermalink.size()
                     + (r.error != null ? ", err=" + r.error : ""));
-            boolean needRetry = false;
-            if (r.boundary.size() >= 1 && r.boundary.size() <= MAX_BOUNDARY_MATCHES) {
-                installBoundary(r.boundary);
-            } else if (r.boundary.size() > MAX_BOUNDARY_MATCHES) {
-                log("boundary: " + r.boundary.size()
+            // Validate the unit-type accessor at runtime: the enum it
+            // returns must declare ad/recommendation constants (checked
+            // via name() and toString(), uppercased — 457 obfuscates the
+            // constant names). This confirms the feed-item anchor.
+            String validAccessor = validateUnitTypeAccessor(r);
+            if (validAccessor != null) {
+                log("unit-type accessor validated: "
+                        + r.feedItemClass + "." + validAccessor);
+            } else {
+                log("unit-type accessor NOT validated (installing anyway,"
+                        + " classifier is fail-open)");
+            }
+            if (!r.boundary.isEmpty()) {
+                installBoundary(rankBoundary(r.boundary), validAccessor);
+            } else if (r.legacyBoundary.size() >= 1
+                    && r.legacyBoundary.size() <= MAX_BOUNDARY_MATCHES) {
+                installLegacyBoundary(r.legacyBoundary);
+            } else if (!r.legacyBoundary.isEmpty()) {
+                log("legacy boundary: " + r.legacyBoundary.size()
                         + " matches, too many, not installing");
             } else {
                 log("boundary: no match");
-                needRetry = true;
             }
-            if (r.permalink.size() == 1) {
-                installPermalink(r.permalink.get(0));
-            } else if (r.permalink.size() > 1) {
-                log("permalink: " + r.permalink.size()
+            if (r.permalinkA06 != null) {
+                installPermalinkA06(r.permalinkA06);
+            } else if (r.legacyPermalink.size() == 1) {
+                installLegacyPermalink(r.legacyPermalink.get(0));
+            } else if (r.legacyPermalink.size() > 1) {
+                log("permalink: " + r.legacyPermalink.size()
                         + " matches, not installing (need exactly 1)");
             } else {
                 log("permalink: no match");
             }
+            boolean needRetry = !boundaryInstalled && !permalinkInstalled;
             if (needRetry && attempt + 1 < MAX_DISCOVERY_ATTEMPTS) {
                 int delay = RETRY_DELAYS_MS[Math.min(attempt, RETRY_DELAYS_MS.length - 1)];
                 sleepQuietly(delay);
@@ -238,6 +272,104 @@ public final class ThreadsHook {
             }
             onDiscoveryDone();
         }
+    }
+
+    // FeedCache classes first (the cache ingest is the primary target),
+    // then the rest in scan order. Cap the install count.
+    private static List<ThreadsDexScan.MethodRef> rankBoundary(
+            List<ThreadsDexScan.MethodRef> in) {
+        List<ThreadsDexScan.MethodRef> ranked =
+                new ArrayList<ThreadsDexScan.MethodRef>();
+        List<ThreadsDexScan.MethodRef> rest =
+                new ArrayList<ThreadsDexScan.MethodRef>();
+        for (ThreadsDexScan.MethodRef m : in) {
+            if (m.className.contains("FeedCache")) {
+                ranked.add(m);
+            } else {
+                rest.add(m);
+            }
+        }
+        ranked.addAll(rest);
+        if (ranked.size() > MAX_BOUNDARY_INSTALLS) {
+            log("boundary: " + in.size() + " candidates, installing top "
+                    + MAX_BOUNDARY_INSTALLS);
+            return ranked.subList(0, MAX_BOUNDARY_INSTALLS);
+        }
+        return ranked;
+    }
+
+    // Returns the validated accessor method name, or null. A candidate
+    // validates when its return type is an enum whose constants mention
+    // ad or recommendation unit names (name() or toString(), uppercased).
+    private static String validateUnitTypeAccessor(ThreadsDexScan.Result r) {
+        if (r.feedItemClass == null || r.unitTypeAccessors.isEmpty()) {
+            return null;
+        }
+        try {
+            Class<?> feedItem = Class.forName(r.feedItemClass, false, appLoader);
+            for (ThreadsDexScan.MethodRef acc : r.unitTypeAccessors) {
+                Method m;
+                try {
+                    m = feedItem.getDeclaredMethod(acc.methodName);
+                } catch (Throwable ignored) {
+                    continue;
+                }
+                Class<?> ret = m.getReturnType();
+                if (ret == null || !ret.isEnum()) continue;
+                Object[] constants;
+                try {
+                    constants = ret.getEnumConstants();
+                } catch (Throwable ignored) {
+                    continue;
+                }
+                if (constants == null) continue;
+                for (Object o : constants) {
+                    Enum<?> e = (Enum<?>) o;
+                    if (ThreadsAdCheck.isAdUnitName(e.name())
+                            || ThreadsAdCheck.isAdUnitName(e.toString())) {
+                        return acc.methodName;
+                    }
+                    String n = e.name().toUpperCase(Locale.US);
+                    if (n.contains("NETEGO") || n.startsWith("SUGGESTED_")) {
+                        return acc.methodName;
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            log("accessor validation error: " + t);
+        }
+        return null;
+    }
+
+    // Resolve a dex type descriptor to a Class for hooking. Primitives,
+    // common java types, arrays, and app classes via the app loader.
+    private static Class<?> resolveType(String desc) throws Exception {
+        if ("I".equals(desc)) return int.class;
+        if ("Z".equals(desc)) return boolean.class;
+        if ("J".equals(desc)) return long.class;
+        if ("D".equals(desc)) return double.class;
+        if ("F".equals(desc)) return float.class;
+        if ("B".equals(desc)) return byte.class;
+        if ("C".equals(desc)) return char.class;
+        if ("S".equals(desc)) return short.class;
+        if ("V".equals(desc)) return void.class;
+        if (desc.startsWith("[")) {
+            return Class.forName(desc.replace('/', '.'), false, appLoader);
+        }
+        if (desc.startsWith("L") && desc.endsWith(";")) {
+            String name = desc.substring(1, desc.length() - 1).replace('/', '.');
+            return Class.forName(name, false, appLoader);
+        }
+        throw new Exception("unresolvable descriptor " + desc);
+    }
+
+    private static Class<?>[] resolveParams(ThreadsDexScan.MethodRef m)
+            throws Exception {
+        Class<?>[] out = new Class<?>[m.paramDescs.length];
+        for (int i = 0; i < m.paramDescs.length; i++) {
+            out[i] = resolveType(m.paramDescs[i]);
+        }
+        return out;
     }
 
     private static void onDiscoveryDone() {
@@ -267,22 +399,34 @@ public final class ThreadsHook {
 
     // ---------- layer 1: feed boundary ----------
 
-    private static void installBoundary(List<ThreadsDexScan.MethodRef> methods) {
+    private static void installBoundary(List<ThreadsDexScan.MethodRef> methods,
+                                        final String validAccessor) {
         if (boundaryInstalled) return;
-        for (ThreadsDexScan.MethodRef m : methods) {
+        for (final ThreadsDexScan.MethodRef m : methods) {
+            // Only install candidates that invoke the validated accessor
+            // (when validation succeeded — otherwise install anyway,
+            // the classifier is fail-open).
+            if (validAccessor != null && m.accessorName != null
+                    && !validAccessor.equals(m.accessorName)) {
+                log("boundary skip (wrong accessor): " + m);
+                continue;
+            }
             try {
                 Class<?> clazz = Class.forName(m.className, false, appLoader);
-                XposedHelpers.findAndHookMethod(clazz, m.methodName,
-                        int.class, int.class, java.util.List.class,
+                Class<?>[] params = resolveParams(m);
+                final List<Integer> listArgs = m.listArgIndices;
+                final boolean returnsList =
+                        "Ljava/util/List;".equals(m.returnDesc);
+                XposedHelpers.findAndHookMethod(clazz, m.methodName, params,
                         new XC_MethodHook() {
                             @Override
                             protected void beforeHookedMethod(MethodHookParam param) {
-                                sanitizeBoundaryArgs(param);
+                                sanitizeBoundaryArgs(param, listArgs);
                             }
 
                             @Override
                             protected void afterHookedMethod(MethodHookParam param) {
-                                sanitizeBoundaryAfter(param);
+                                sanitizeBoundaryAfter(param, listArgs, returnsList);
                             }
                         });
                 log("boundary installed: " + m);
@@ -293,24 +437,63 @@ public final class ThreadsHook {
         boundaryInstalled = true;
     }
 
-    // Before the batch reaches the feed cache: swap the List argument for
-    // a filtered copy (the original list may be unmodifiable).
-    private static void sanitizeBoundaryArgs(XC_MethodHook.MethodHookParam param) {
-        try {
-            if (param.args == null || param.args.length < 3) return;
-            Object arg = param.args[2];
-            if (!(arg instanceof List)) return;
-            List<?> list = (List<?>) arg;
-            if (list.isEmpty()) return;
-            List<Object> kept = ThreadsAdCheck.filterAds(list);
-            int removed = list.size() - kept.size();
-            if (removed > 0) {
-                param.args[2] = kept;
-                boundaryRemoved.addAndGet(removed);
+    // Legacy v3.28 boundary: (int, int, List) -> non-void. Kept as a
+    // fallback for older Threads versions only.
+    private static void installLegacyBoundary(List<ThreadsDexScan.MethodRef> methods) {
+        if (boundaryInstalled) return;
+        for (ThreadsDexScan.MethodRef m : methods) {
+            try {
+                Class<?> clazz = Class.forName(m.className, false, appLoader);
+                final List<Integer> listArgs = new ArrayList<Integer>();
+                listArgs.add(2);
+                XposedHelpers.findAndHookMethod(clazz, m.methodName,
+                        int.class, int.class, java.util.List.class,
+                        new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) {
+                                sanitizeBoundaryArgs(param, listArgs);
+                            }
+
+                            @Override
+                            protected void afterHookedMethod(MethodHookParam param) {
+                                sanitizeBoundaryAfter(param, listArgs, false);
+                            }
+                        });
+                log("legacy boundary installed: " + m);
+            } catch (Throwable t) {
+                log("legacy boundary hook failed " + m + ": " + t);
             }
-            int n = boundaryBatches.incrementAndGet();
-            if (removed > 0 && (n <= 5 || n % 100 == 0)) {
-                log("boundary batch #" + n + ": removed " + removed + " ad items");
+        }
+        boundaryInstalled = true;
+    }
+
+    // Before a batch reaches the feed cache: swap each List argument for
+    // a filtered copy (the original list may be unmodifiable). An
+    // argument is only replaced when at least one ad item was removed,
+    // so non-feed lists pass through untouched.
+    private static void sanitizeBoundaryArgs(XC_MethodHook.MethodHookParam param,
+                                             List<Integer> listArgs) {
+        try {
+            if (param.args == null) return;
+            for (int idx : listArgs) {
+                if (idx < 0 || idx >= param.args.length) continue;
+                Object arg = param.args[idx];
+                if (!(arg instanceof List)) continue;
+                List<?> list = (List<?>) arg;
+                if (list.isEmpty()) continue;
+                List<Object> kept = ThreadsAdCheck.filterAds(list);
+                int removed = list.size() - kept.size();
+                if (removed > 0) {
+                    param.args[idx] = kept;
+                    boundaryRemoved.addAndGet(removed);
+                    int n = boundaryBatches.incrementAndGet();
+                    if (n <= 5 || n % 100 == 0) {
+                        log("boundary batch #" + n + ": removed "
+                                + removed + " ad items");
+                    }
+                } else {
+                    boundaryBatches.incrementAndGet();
+                }
             }
         } catch (Throwable t) {
             XposedBridge.log(TAG + "boundary before error: " + t);
@@ -318,16 +501,33 @@ public final class ThreadsHook {
     }
 
     // After the call: the method may have added items to the (now our)
-    // list; remove late arrivals in place.
-    private static void sanitizeBoundaryAfter(XC_MethodHook.MethodHookParam param) {
+    // lists; remove late arrivals in place. If the method returns a List,
+    // filter that too.
+    private static void sanitizeBoundaryAfter(XC_MethodHook.MethodHookParam param,
+                                              List<Integer> listArgs,
+                                              boolean returnsList) {
         try {
-            if (param.args == null || param.args.length < 3) return;
-            Object arg = param.args[2];
-            if (!(arg instanceof List)) return;
-            int removed = ThreadsAdCheck.removeAdsInPlace((List<?>) arg);
-            if (removed > 0) {
-                boundaryRemoved.addAndGet(removed);
-                log("boundary after: removed " + removed + " late ad items");
+            if (param.args != null) {
+                for (int idx : listArgs) {
+                    if (idx < 0 || idx >= param.args.length) continue;
+                    Object arg = param.args[idx];
+                    if (!(arg instanceof List)) continue;
+                    int removed = ThreadsAdCheck.removeAdsInPlace((List<?>) arg);
+                    if (removed > 0) {
+                        boundaryRemoved.addAndGet(removed);
+                        log("boundary after: removed " + removed + " late ad items");
+                    }
+                }
+            }
+            if (returnsList && param.getResult() instanceof List) {
+                List<?> res = (List<?>) param.getResult();
+                List<Object> kept = ThreadsAdCheck.filterAds(res);
+                int removed = res.size() - kept.size();
+                if (removed > 0) {
+                    param.setResult(kept);
+                    boundaryRemoved.addAndGet(removed);
+                    log("boundary result: removed " + removed + " ad items");
+                }
             }
         } catch (Throwable ignored) {
         }
@@ -391,9 +591,47 @@ public final class ThreadsHook {
         }
     }
 
-    // ---------- layer 3: permalink reply-ads fetch ----------
+    // ---------- layer 3: permalink reply-ads ----------
 
-    private static void installPermalink(ThreadsDexScan.MethodRef m) {
+    // The (UseCase, List) step of PermalinkAdsUseCase validates and
+    // places reply-ad candidates. Replace its candidate list with an
+    // empty list, so no reply ad is placed. The reply posts themselves
+    // are not in this list (they flow through a separate path).
+    private static void installPermalinkA06(ThreadsDexScan.MethodRef m) {
+        if (permalinkInstalled) return;
+        try {
+            Class<?> clazz = Class.forName(m.className, false, appLoader);
+            Class<?>[] params = resolveParams(m);
+            XposedHelpers.findAndHookMethod(clazz, m.methodName, params,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            try {
+                                if (param.args == null || param.args.length < 2) return;
+                                Object arg = param.args[1];
+                                if (!(arg instanceof List)) return;
+                                int n = ((List<?>) arg).size();
+                                param.args[1] = new ArrayList<Object>();
+                                int c = permalinkShort.incrementAndGet();
+                                if (c <= 5) {
+                                    log("permalink candidates cleared (was "
+                                            + n + ") #" + c);
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+            permalinkInstalled = true;
+            log("permalink installed: " + m);
+        } catch (Throwable t) {
+            log("permalink hook failed " + m + ": " + t);
+        }
+    }
+
+    // Legacy v3.28 permalink: the single static method (OwnClass) ->
+    // Object (the reply-ads fetch use case) short-circuited so no request
+    // is sent. Kept as a fallback for older Threads versions only.
+    private static void installLegacyPermalink(ThreadsDexScan.MethodRef m) {
         if (permalinkInstalled) return;
         try {
             Class<?> clazz = Class.forName(m.className, false, appLoader);
@@ -410,9 +648,9 @@ public final class ThreadsHook {
                         }
                     });
             permalinkInstalled = true;
-            log("permalink installed: " + m);
+            log("legacy permalink installed: " + m);
         } catch (Throwable t) {
-            log("permalink hook failed " + m + ": " + t);
+            log("legacy permalink hook failed " + m + ": " + t);
         }
     }
 

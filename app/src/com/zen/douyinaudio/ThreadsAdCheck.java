@@ -10,12 +10,17 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
-// Fail-open ad classifier for Threads feed items (pure Java, JVM-testable):
-// finds the feed unit-type enum on an item — a direct enum field, or a
-// no-arg method returning an enum (one level of nesting into a plain
-// object field is allowed) — and checks its constant name against known
-// ad values. Anything unknown is organic. The bare word "ad" is never
-// used as a search marker; only whole enum constant names count.
+// Fail-open ad classifier for Threads feed items (pure Java, JVM-testable).
+//
+// v3.29: rewritten after offline analysis of the real Threads 457 dex.
+// The feed item is a union class (e.g. X.5eZ) whose unit-type enum
+// (e.g. X.3AH) has OBFUSCATED constant names (A04, A05, ...) — but each
+// constant carries the real name as a String field, so .name() may be
+// lowercase ("ad") and .toString() the uppercase value ("AD") (or the
+// other way round). The classifier therefore checks BOTH accessors,
+// uppercased. It also treats a non-null Ad4ad field as an ad, and probes
+// raw Pando trees (TreeJNI) by field name, since the Pando layer's items
+// are trees, not union objects. Anything unknown is organic.
 public final class ThreadsAdCheck {
 
     private static final Set<String> AD_EXACT = new HashSet<String>();
@@ -28,8 +33,26 @@ public final class ThreadsAdCheck {
         AD_EXACT.add("ADS_FEEDBACK_INTERFACE");
     }
 
+    // Unobfuscated Pando schema type marking an ad-for-ad unit. A
+    // non-null field of this type on a feed item means the item is an ad.
+    private static final String AD4AD_TYPE =
+            "com.instagram.model.reels.netego.Ad4adDictImpl";
+    private static final String TREE_JNI_CLASS = "com.facebook.pando.TreeJNI";
+    // Pando field names that may mark an ad in the feed response. The
+    // exact set is best-effort (fail-open): a missing field simply does
+    // not match.
+    private static final String[] TREE_BOOL_FIELDS = {
+            "is_sponsored", "isSponsored"
+    };
+    private static final String[] TREE_TAG_FIELDS = {
+            "sponsor_tag", "sponsor_tags"
+    };
+    private static final String[] TREE_TYPE_FIELDS = {
+            "unit_type", "feed_unit_type"
+    };
+
     private interface Accessor {
-        String unitName(Object item);
+        Enum<?> unitEnum(Object item);
     }
 
     private static final class FieldAccessor implements Accessor {
@@ -39,10 +62,10 @@ public final class ThreadsAdCheck {
             this.f = f;
         }
 
-        public String unitName(Object item) {
+        public Enum<?> unitEnum(Object item) {
             try {
                 Object v = f.get(item);
-                return v instanceof Enum ? ((Enum<?>) v).name() : null;
+                return v instanceof Enum ? (Enum<?>) v : null;
             } catch (Throwable ignored) {
                 return null;
             }
@@ -56,10 +79,10 @@ public final class ThreadsAdCheck {
             this.m = m;
         }
 
-        public String unitName(Object item) {
+        public Enum<?> unitEnum(Object item) {
             try {
                 Object v = m.invoke(item);
-                return v instanceof Enum ? ((Enum<?>) v).name() : null;
+                return v instanceof Enum ? (Enum<?>) v : null;
             } catch (Throwable ignored) {
                 return null;
             }
@@ -75,10 +98,10 @@ public final class ThreadsAdCheck {
             inner = i;
         }
 
-        public String unitName(Object item) {
+        public Enum<?> unitEnum(Object item) {
             try {
                 Object v = outer.get(item);
-                return v == null ? null : inner.unitName(v);
+                return v == null ? null : inner.unitEnum(v);
             } catch (Throwable ignored) {
                 return null;
             }
@@ -86,7 +109,7 @@ public final class ThreadsAdCheck {
     }
 
     private static final Accessor NONE = new Accessor() {
-        public String unitName(Object item) {
+        public Enum<?> unitEnum(Object item) {
             return null;
         }
     };
@@ -96,25 +119,46 @@ public final class ThreadsAdCheck {
     // multiple threads and can re-enter class init).
     private static final ConcurrentHashMap<Class<?>, Accessor> CACHE =
             new ConcurrentHashMap<Class<?>, Accessor>();
+    private static final ConcurrentHashMap<Class<?>, Field> AD4AD_CACHE =
+            new ConcurrentHashMap<Class<?>, Field>();
+
+    // Lazily resolved TreeJNI probe methods (resolved on first use; null
+    // when unavailable, e.g. off-device unit tests).
+    private static volatile Method treeGetBoolean;
+    private static volatile Method treeHasField;
+    private static volatile Method treeGetString;
+    private static volatile boolean treeMethodsResolved = false;
 
     private ThreadsAdCheck() {
     }
 
     public static boolean isAdUnitName(String name) {
         if (name == null) return false;
+        String n = name.toUpperCase(java.util.Locale.US);
         // Recommendation units are always organic.
-        if (name.contains("NETEGO") || name.startsWith("SUGGESTED_")) return false;
-        if (AD_EXACT.contains(name)) return true;
-        if (name.startsWith("AD_")) return true;
-        if (name.endsWith("_AD")) return true;
+        if (n.contains("NETEGO") || n.startsWith("SUGGESTED_")) return false;
+        if (AD_EXACT.contains(n)) return true;
+        if (n.startsWith("AD_")) return true;
+        if (n.endsWith("_AD")) return true;
         return false;
     }
 
     public static boolean isAd(Object item) {
         if (item == null) return false;
+        if (isAdTree(item)) return true;
+        if (hasAd4adField(item)) return true;
         Accessor a = accessorFor(item.getClass());
         if (a == NONE) return false;
-        return isAdUnitName(a.unitName(item));
+        Enum<?> e;
+        try {
+            e = a.unitEnum(item);
+        } catch (Throwable ignored) {
+            return false;
+        }
+        if (e == null) return false;
+        // Check both accessors: .name() may be lowercase ("ad") while
+        // .toString() returns the stored value ("AD"), or vice versa.
+        return isAdUnitName(e.name()) || isAdUnitName(e.toString());
     }
 
     // New list minus ad items (null-safe; never throws).
@@ -154,6 +198,110 @@ public final class ThreadsAdCheck {
         }
         return removed;
     }
+
+    // --- Ad4ad field signal ---
+
+    private static boolean hasAd4adField(Object item) {
+        try {
+            Class<?> c = item.getClass();
+            Field f = AD4AD_CACHE.get(c);
+            if (f == null) {
+                f = findAd4adField(c);
+                if (f != null) AD4AD_CACHE.putIfAbsent(c, f);
+            }
+            if (f == null) return false;
+            return f.get(item) != null;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static Field findAd4adField(Class<?> c) {
+        for (Class<?> k = c; k != null && k != Object.class; k = k.getSuperclass()) {
+            Field[] fields;
+            try {
+                fields = k.getDeclaredFields();
+            } catch (Throwable ignored) {
+                continue;
+            }
+            for (Field f : fields) {
+                if (AD4AD_TYPE.equals(f.getType().getName())) {
+                    try {
+                        f.setAccessible(true);
+                    } catch (Throwable ignored) {
+                        continue;
+                    }
+                    return f;
+                }
+            }
+        }
+        return null;
+    }
+
+    // --- Pando tree probing ---
+
+    // True if this item is a Pando tree (TreeJNI or a subclass of it).
+    private static boolean isTree(Object item) {
+        for (Class<?> k = item.getClass(); k != null; k = k.getSuperclass()) {
+            if (TREE_JNI_CLASS.equals(k.getName())) return true;
+        }
+        return false;
+    }
+
+    private static boolean isAdTree(Object item) {
+        if (!isTree(item)) return false;
+        resolveTreeMethods(item);
+        if (treeGetBoolean == null && treeHasField == null
+                && treeGetString == null) {
+            return false;
+        }
+        try {
+            if (treeGetBoolean != null) {
+                for (String f : TREE_BOOL_FIELDS) {
+                    Object v = treeGetBoolean.invoke(item, f);
+                    if (Boolean.TRUE.equals(v)) return true;
+                }
+            }
+            if (treeHasField != null) {
+                for (String f : TREE_TAG_FIELDS) {
+                    Object v = treeHasField.invoke(item, f);
+                    if (Boolean.TRUE.equals(v)) return true;
+                }
+            }
+            if (treeGetString != null) {
+                for (String f : TREE_TYPE_FIELDS) {
+                    Object v = treeGetString.invoke(item, f);
+                    if (v instanceof String && isAdUnitName((String) v)) return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static void resolveTreeMethods(Object item) {
+        if (treeMethodsResolved) return;
+        treeMethodsResolved = true;
+        try {
+            Class<?> tree = Class.forName(TREE_JNI_CLASS, false,
+                    item.getClass().getClassLoader());
+            try {
+                treeGetBoolean = tree.getMethod("getBooleanValue", String.class);
+            } catch (Throwable ignored) {
+            }
+            try {
+                treeHasField = tree.getMethod("hasFieldValue", String.class);
+            } catch (Throwable ignored) {
+            }
+            try {
+                treeGetString = tree.getMethod("getStringValue", String.class);
+            } catch (Throwable ignored) {
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    // --- enum accessor resolution ---
 
     private static Accessor accessorFor(Class<?> c) {
         Accessor a = CACHE.get(c);
@@ -242,16 +390,18 @@ public final class ThreadsAdCheck {
         return null;
     }
 
+    // Does this enum type declare a constant whose name (or toString
+    // value), uppercased, is a known ad or recommendation unit? The
+    // constants' names may be obfuscated or lowercase in 457.
     private static boolean enumTypeMentionsAds(Class<?> enumType) {
         try {
             Object[] constants = enumType.getEnumConstants();
             if (constants == null) return false;
             for (Object o : constants) {
-                String n = ((Enum<?>) o).name();
-                if (AD_EXACT.contains(n) || n.contains("NETEGO")
-                        || n.startsWith("SUGGESTED_")) {
-                    return true;
-                }
+                Enum<?> e = (Enum<?>) o;
+                if (isAdUnitName(e.name()) || isAdUnitName(e.toString())) return true;
+                String n = e.name().toUpperCase(java.util.Locale.US);
+                if (n.contains("NETEGO") || n.startsWith("SUGGESTED_")) return true;
             }
         } catch (Throwable ignored) {
         }
