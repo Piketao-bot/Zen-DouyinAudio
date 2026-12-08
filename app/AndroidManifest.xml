@@ -1,13 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.zen.douyinaudio"
-    android:versionCode="62"
-    android:versionName="1.2">
+    android:versionCode="68"
+    android:versionName="1.3">
     <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="30" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <application android:label="Zen" android:icon="@drawable/ic_launcher" android:roundIcon="@drawable/ic_launcher" android:allowBackup="false">
         <service android:name=".SaveService" android:exported="true" />
+        <receiver android:name=".DiagReceiver" android:exported="true" />
         <activity android:name=".MainActivity" android:exported="true"
             android:theme="@android:style/Theme.Material.Light" />
         <activity-alias android:name=".LauncherAlias" android:enabled="true"

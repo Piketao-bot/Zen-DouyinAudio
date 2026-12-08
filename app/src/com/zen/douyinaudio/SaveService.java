@@ -45,6 +45,7 @@ public class SaveService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         final String url = intent == null ? null : intent.getStringExtra("url");
+        final boolean video = intent != null && "video".equals(intent.getStringExtra("mode"));
         if (url == null) {
             stopSelf();
             return START_NOT_STICKY;
@@ -53,7 +54,7 @@ public class SaveService extends Service {
             active++;
         }
         try {
-            startForeground(FG_ID, buildNotif("Zen", "正在保存音频…",
+            startForeground(FG_ID, buildNotif("Zen", video ? "正在保存视频…" : "正在保存音频…",
                     android.R.drawable.stat_sys_download, true));
         } catch (Throwable t) {
             XLog.log("DyAudio: startForeground failed: " + t);
@@ -63,13 +64,24 @@ public class SaveService extends Service {
             @Override
             public void run() {
                 try {
-                    String name = Saver.run(getApplicationContext(), url);
-                    notifyDone("音频已保存", name,
+                    String name = video ? Saver.runVideo(getApplicationContext(), url)
+                            : Saver.run(getApplicationContext(), url);
+                    if (video) DouyinDiag.writeFromModule(
+                            getApplicationContext(), "video saved: " + name);
+                    notifyDone(video
+                                    ? (Saver.lastVideoGain > 1.01
+                                            ? "视频已保存（音量已增强）" : "视频已保存")
+                                    : "音频已保存", name,
                             android.R.drawable.stat_sys_download_done);
                 } catch (Throwable t) {
                     XLog.log("DyAudio: service job failed: " + t);
-                    Saver.toast(getApplicationContext(), "音频保存失败，看LSPosed日志");
-                    notifyDone("音频保存失败", String.valueOf(t),
+                    if (video) DouyinDiag.writeFromModule(
+                            getApplicationContext(),
+                            "video save FAILED: " + t);
+                    Saver.toast(getApplicationContext(), video
+                            ? "视频保存失败：" + Saver.shortReason(t)
+                            : "音频保存失败，看LSPosed日志");
+                    notifyDone(video ? "视频保存失败" : "音频保存失败", String.valueOf(t),
                             android.R.drawable.stat_notify_error);
                 } finally {
                     boolean last;
