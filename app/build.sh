@@ -29,6 +29,6 @@ if [ ! -f debug.keystore ]; then
     -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
 fi
 $BT/apksigner sign --ks debug.keystore --ks-pass pass:android --key-pass pass:android \
-  --out build/Zen-v1.3.apk build/aligned.apk
-$BT/apksigner verify --print-certs build/Zen-v1.3.apk | head -2
-ls -la build/Zen-v1.3.apk
+  --out build/Zen-v1.2.apk build/aligned.apk
+$BT/apksigner verify --print-certs build/Zen-v1.2.apk | head -2
+ls -la build/Zen-v1.2.apk
