@@ -6,7 +6,6 @@ import android.content.pm.ApplicationInfo;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
-import android.util.DisplayMetrics;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.TextView;
@@ -14,19 +13,20 @@ import android.widget.Toast;
 
 import java.io.File;
 import java.io.FileWriter;
-import java.lang.reflect.Method;
-import java.lang.reflect.Modifier;
 import java.text.SimpleDateFormat;
-import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashSet;
-import java.util.List;
-import java.util.Locale;
 import java.util.Set;
 import java.util.WeakHashMap;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import de.robv.android.xposed.AndroidAppHelper;
 import de.robv.android.xposed.XC_MethodHook;
@@ -113,17 +113,20 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 // Layers (independent — losing one does not lose the rest):
 //  1. Feed boundary: runtime dex discovery finds List-taking methods
 //     that invoke the feed item's unit-type accessor (feed-cache batch
-//     methods first). The List arguments are sanitized before and after
-//     the call; a List result is filtered too.
-//  2. Pando: com.facebook.pando.TreeJNI List accessors (shape-selected:
-//     returns List, non-abstract, non-native) have ad items removed from
-//     the returned list. Items here are raw trees, so the classifier
-//     probes them by Pando field name.
+//     methods first). List arguments are sanitized before and after
+//     the call; a List result is filtered too. The classifier ORs the
+//     app's own sponsored check (v3.36), so THREAD-unit sponsored
+//     posts are caught.
+//  2. Row filter (v3.38): cold-start cached items bypass boundary
+//     writes, so the row mapper returns no rows for items the app's
+//     own sponsored chain proves sponsored.
 //  3. Permalink: the (UseCase, List) step of PermalinkAdsUseCase that
 //     validates/places reply-ad candidates gets its candidate list
 //     replaced with an empty list, so no reply ad is placed.
-//  4. Rendered label: a TextView whose text is exactly "Sponsored" or
-//     "Ad" gets its feed card collapsed (inert on Compose builds).
+// (The v3.28 Pando and rendered-label layers were proven inert on
+// 457 — Media/feed items are not TreeJNI trees and Compose has no
+// real TextView — and were removed in the v3.40 final cleanup,
+// together with all diagnostic file logging/samplers/counters.)
 //
 // Fail-open everywhere: unclassifiable items are left alone; no layer
 // throws into the host app. No single global lock: hook code runs on
@@ -134,7 +137,6 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 public final class ThreadsHook {
     private static final String TAG = "ZenThreads: ";
     private static final String THREADS_PKG = "com.instagram.barcelona";
-    private static final String PANDO_CLASS = "com.facebook.pando.TreeJNI";
     private static final int MAX_BOUNDARY_MATCHES = 8;
     private static final int[] RETRY_DELAYS_MS = {250, 1000, 3000};
     private static final int MAX_DISCOVERY_ATTEMPTS = 4; // 1 + 3 retries
@@ -154,36 +156,19 @@ public final class ThreadsHook {
     private static final AtomicBoolean discoveryStarted = new AtomicBoolean(false);
     private static volatile boolean boundaryInstalled = false;
     private static volatile boolean permalinkInstalled = false;
+    // v3.41: Pando + rendered-label layers restored from v3.39
+    // (removed in the v3.40 cleanup, after which Zen reported ads
+    // back + Threads crashing; root cause unproven, so the safe
+    // final keeps every v3.39 layer).
     private static volatile boolean pandoInstalled = false;
     private static volatile boolean labelInstalled = false;
-    private static volatile boolean readyToastShown = false;
-
-    private static final AtomicInteger boundaryBatches = new AtomicInteger(0);
-    private static final AtomicInteger boundaryRemoved = new AtomicInteger(0);
+    private static final AtomicInteger pandoCalls = new AtomicInteger(0);
     private static final AtomicInteger pandoRemoved = new AtomicInteger(0);
     private static final AtomicInteger pandoHits = new AtomicInteger(0);
     private static final AtomicInteger labelHidden = new AtomicInteger(0);
-    private static final AtomicInteger permalinkShort = new AtomicInteger(0);
-    // v3.32 instrumentation counters (see logBoundaryFire): firings
-    // per installed boundary method, total firings, and Pando
-    // accessor calls that reached classification.
-    private static final ConcurrentHashMap<String, AtomicInteger> boundaryFireCounts =
-            new ConcurrentHashMap<String, AtomicInteger>();
-    private static final AtomicInteger boundaryFireTotal = new AtomicInteger(0);
-    private static final AtomicInteger pandoCalls = new AtomicInteger(0);
-    // v3.34 cache-read sampler counters (see installCacheReadSampler):
-    // reads of the feed window via BarcelonaFeedCache.A07(int)->List.
-    private static final AtomicInteger cacheReadCalls = new AtomicInteger(0);
-    private static final AtomicInteger cacheReadTotalItems = new AtomicInteger(0);
-    private static final AtomicBoolean cacheReadInstalled = new AtomicBoolean(false);
-    // v3.35 row-pipeline sampler counters (see installRowSampler):
-    // row-mapper calls, and how many backing items had an ad unit.
-    private static final AtomicInteger rowCalls = new AtomicInteger(0);
-    private static final AtomicInteger rowAdUnits = new AtomicInteger(0);
-    private static final AtomicBoolean rowSamplerInstalled = new AtomicBoolean(false);
-
-    // Views whose ad card was already hidden (main-thread use only).
-    private static final WeakHashMap<View, Boolean> labelDone = new WeakHashMap<View, Boolean>();
+    private static final WeakHashMap<View, Boolean> labelDone =
+            new WeakHashMap<View, Boolean>();
+    private static volatile boolean readyToastShown = false;
 
     private ThreadsHook() {
     }
@@ -194,14 +179,25 @@ public final class ThreadsHook {
         appLoader = lpparam.classLoader;
         XposedBridge.log(TAG + "loaded into " + lpparam.processName);
 
-        installLabelLayer();
-        installPandoLayer();
-
         // Video download (v3.30 copy-link trigger; v3.33: the ... menu's
         // Save item replaces the bookmark — see ThreadsVideoSave).
         // Idempotent, retried from onDiscoveryDone() if the class is
         // not loadable yet at this point.
-        ThreadsVideoSave.init(appLoader);
+        try {
+            installLabelLayer();
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "label layer failed: " + t);
+        }
+        try {
+            installPandoLayer();
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "pando layer failed: " + t);
+        }
+        try {
+            ThreadsVideoSave.init(appLoader);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "video save init failed: " + t);
+        }
 
         // Discovery runs after Application.attach() (class loader ready).
         // attach() is final on Application, so it cannot be overridden away.
@@ -216,7 +212,10 @@ public final class ThreadsHook {
                                 capturedApp = (Context) param.thisObject;
                             } catch (Throwable ignored) {
                             }
-                            startDiscovery();
+                            try {
+                                startDiscovery();
+                            } catch (Throwable ignored) {
+                            }
                         }
                     });
         } catch (Throwable t) {
@@ -233,7 +232,10 @@ public final class ThreadsHook {
                                 capturedApp = (Context) param.thisObject;
                             } catch (Throwable ignored) {
                             }
-                            startDiscovery();
+                            try {
+                                startDiscovery();
+                            } catch (Throwable ignored) {
+                            }
                         }
                     });
         } catch (Throwable t) {
@@ -251,14 +253,21 @@ public final class ThreadsHook {
 
     // ---------- logging ----------
 
+    // v3.41: diagnostic file restored from v3.39 (removed in
+    // v3.40; without it a failure like the v3.40 regression is
+    // undiagnosable on-device). Never throws.
     private static void log(String line) {
-        XposedBridge.log(TAG + line);
+        try {
+            XposedBridge.log(TAG + line);
+        } catch (Throwable ignored) {
+        }
         try {
             File dir = Environment.getExternalStoragePublicDirectory(
                     Environment.DIRECTORY_DOWNLOADS);
-            FileWriter w = new FileWriter(new File(dir, "ZenThreadsDiag.txt"), true);
-            w.write(new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date())
-                    + " [formal] " + line + "\n");
+            FileWriter w = new FileWriter(
+                    new File(dir, "ZenThreadsDiag.txt"), true);
+            w.write(new SimpleDateFormat("HH:mm:ss", Locale.US)
+                    .format(new Date()) + " [formal] " + line + "\n");
             w.close();
         } catch (Throwable ignored) {
         }
@@ -341,6 +350,9 @@ public final class ThreadsHook {
                     + ", mediaId=" + r.mediaIdMethod
                     + ", rowMapper=" + r.rowMapper
                     + ", rowUnitArg=" + r.rowMapperUnitArg
+                    + ", sponsored=" + r.sponsoredCheckClass
+                    + ", rowChain=" + (r.rowMediaExtractor != null)
+                    + ", restrictLambda=" + r.restrictLambdaClass
                     + (r.error != null ? ", err=" + r.error : ""));
             // Validate the unit-type accessor at runtime: the enum it
             // returns must declare ad/recommendation constants (checked
@@ -354,26 +366,44 @@ public final class ThreadsHook {
                 log("unit-type accessor NOT validated (installing anyway,"
                         + " classifier is fail-open)");
             }
-            if (!r.boundary.isEmpty()) {
-                installBoundary(rankBoundary(r.boundary), validAccessor);
-            } else if (r.legacyBoundary.size() >= 1
-                    && r.legacyBoundary.size() <= MAX_BOUNDARY_MATCHES) {
-                installLegacyBoundary(r.legacyBoundary);
-            } else if (!r.legacyBoundary.isEmpty()) {
-                log("legacy boundary: " + r.legacyBoundary.size()
-                        + " matches, too many, not installing");
-            } else {
-                log("boundary: no match");
+            try {
+                installSponsoredCheck(r);
+            } catch (Throwable t) {
+                log("sponsored check install error: " + t);
             }
-            if (r.permalinkA06 != null) {
-                installPermalinkA06(r.permalinkA06);
-            } else if (r.legacyPermalink.size() == 1) {
-                installLegacyPermalink(r.legacyPermalink.get(0));
-            } else if (r.legacyPermalink.size() > 1) {
-                log("permalink: " + r.legacyPermalink.size()
-                        + " matches, not installing (need exactly 1)");
-            } else {
-                log("permalink: no match");
+            try {
+                installRowSponsoredChain(r);
+            } catch (Throwable t) {
+                log("row chain install error: " + t);
+            }
+            try {
+                if (!r.boundary.isEmpty()) {
+                    installBoundary(rankBoundary(r.boundary), validAccessor);
+                } else if (r.legacyBoundary.size() >= 1
+                        && r.legacyBoundary.size() <= MAX_BOUNDARY_MATCHES) {
+                    installLegacyBoundary(r.legacyBoundary);
+                } else if (!r.legacyBoundary.isEmpty()) {
+                    log("legacy boundary: " + r.legacyBoundary.size()
+                            + " matches, too many, not installing");
+                } else {
+                    log("boundary: no match");
+                }
+            } catch (Throwable t) {
+                log("boundary install error: " + t);
+            }
+            try {
+                if (r.permalinkA06 != null) {
+                    installPermalinkA06(r.permalinkA06);
+                } else if (r.legacyPermalink.size() == 1) {
+                    installLegacyPermalink(r.legacyPermalink.get(0));
+                } else if (r.legacyPermalink.size() > 1) {
+                    log("permalink: " + r.legacyPermalink.size()
+                            + " matches, not installing (need exactly 1)");
+                } else {
+                    log("permalink: no match");
+                }
+            } catch (Throwable t) {
+                log("permalink install error: " + t);
             }
             boolean needRetry = !boundaryInstalled && !permalinkInstalled;
             if (needRetry && attempt + 1 < MAX_DISCOVERY_ATTEMPTS) {
@@ -393,6 +423,116 @@ public final class ThreadsHook {
             }
             onDiscoveryDone();
         }
+    }
+
+    // v3.36: install the app's own sponsored判定 into the
+    // classifier. Ads are ordinary THREAD-unit posts whose Media
+    // carries the sponsored mark (offline dex: X.04Z.A01 via
+    // X.05C.A01, only THREAD units reach the Media check), so the
+    // unit/Ad4ad classifier alone never sees them — that explains
+    // every zero-removal log. Discovery: dex anchor string
+    // "BarcelonaFeedSponsoredModelIdentifier" -> its class (scan);
+    // here, that class must have exactly one static
+    // (feedItemClass)->boolean method, else nothing installs
+    // (fail-open). Recommendations are safe: non-THREAD units
+    // return null inside the app's own check.
+    private static void installSponsoredCheck(ThreadsDexScan.Result r) {
+        try {
+            if (r == null || r.sponsoredCheckClass == null
+                    || r.feedItemClass == null) {
+                log("sponsored check: no anchor class, not installing");
+                return;
+            }
+            Class<?> cls = Class.forName(r.sponsoredCheckClass, false, appLoader);
+            Class<?> feedItem = Class.forName(r.feedItemClass, false, appLoader);
+            Method found = null;
+            for (Method m : cls.getDeclaredMethods()) {
+                if (!Modifier.isStatic(m.getModifiers())) continue;
+                if (m.getReturnType() != boolean.class) continue;
+                Class<?>[] params = m.getParameterTypes();
+                if (params.length != 1 || params[0] != feedItem) continue;
+                if (found != null) {
+                    log("sponsored check: ambiguous static (feedItem)->boolean"
+                            + " on " + r.sponsoredCheckClass + ", not installing");
+                    return;
+                }
+                found = m;
+            }
+            if (found == null) {
+                log("sponsored check: no static (feedItem)->boolean on "
+                        + r.sponsoredCheckClass + ", not installing");
+                return;
+            }
+            found.setAccessible(true);
+            ThreadsAdCheck.setSponsoredCheck(found, feedItem);
+            log("sponsored check installed: " + r.sponsoredCheckClass
+                    + "." + found.getName());
+        } catch (Throwable t) {
+            log("sponsored check failed: " + t);
+        }
+    }
+
+    // v3.37: install the row-level sponsored chain for the
+    // cold-start filter. v3.36 boundary filtering only sees newly
+    // fetched batches; disk-cache-restored items reach the row
+    // mapper without passing a boundary write hook (17:26 log:
+    // sponsored check installed, removed=1, ads visible at first,
+    // gone after scrolling). The combine lambda classifies each
+    // row item ad/post via extractor(wrapper)->Media,
+    // wrap(Media-as-tree)->model, check(model)->boolean
+    // (is_sponsored); ThreadsDexScan discovers that chain by shape
+    // from the lambda's invoke targets, exactly-one validated.
+    // Here every link is re-validated by reflection (static, exact
+    // parameter/return types, Media assignable to the wrap's tree
+    // parameter); any mismatch installs nothing (fail-open).
+    private static void installRowSponsoredChain(ThreadsDexScan.Result r) {
+        try {
+            if (r == null || r.rowMediaExtractor == null
+                    || r.rowSponsoredWrap == null
+                    || r.rowSponsoredCheck == null
+                    || r.rowMapper == null) {
+                log("row sponsored chain: not discovered, row filter off");
+                return;
+            }
+            Method extractor = resolveStaticMethod(r.rowMediaExtractor);
+            Method wrap = resolveStaticMethod(r.rowSponsoredWrap);
+            Method check = resolveStaticMethod(r.rowSponsoredCheck);
+            Class<?> wrapperClass = resolveType(r.rowMapper.paramDescs[0]);
+            Class<?> mediaClass = Class.forName(
+                    "com.instagram.feed.media.Media", false, appLoader);
+            if (extractor.getParameterTypes()[0] != wrapperClass
+                    || extractor.getReturnType() != mediaClass
+                    || !wrap.getParameterTypes()[0]
+                            .isAssignableFrom(mediaClass)
+                    || check.getParameterTypes()[0] != wrap.getReturnType()
+                    || check.getReturnType() != boolean.class) {
+                log("row sponsored chain: type mismatch, row filter off");
+                return;
+            }
+            ThreadsAdCheck.setRowSponsoredChain(extractor, wrap, check,
+                    wrapperClass, mediaClass);
+            log("row sponsored chain installed: "
+                    + r.rowMediaExtractor.className + "."
+                    + r.rowMediaExtractor.methodName + " -> "
+                    + r.rowSponsoredWrap.className + "."
+                    + r.rowSponsoredWrap.methodName + " -> "
+                    + r.rowSponsoredCheck.className + "."
+                    + r.rowSponsoredCheck.methodName);
+        } catch (Throwable t) {
+            log("row sponsored chain failed: " + t);
+        }
+    }
+
+    private static Method resolveStaticMethod(ThreadsDexScan.MethodRef ref)
+            throws Exception {
+        Class<?> clazz = Class.forName(ref.className, false, appLoader);
+        Method m = clazz.getDeclaredMethod(ref.methodName,
+                resolveParams(ref));
+        if (!Modifier.isStatic(m.getModifiers())) {
+            throw new Exception("not static: " + ref);
+        }
+        m.setAccessible(true);
+        return m;
     }
 
     // FeedCache classes first (the cache ingest is the primary target),
@@ -514,19 +654,28 @@ public final class ThreadsHook {
     }
 
     private static void onDiscoveryDone() {
-        log("layers: boundary=" + boundaryInstalled + " pando=" + pandoInstalled
-                + " permalink=" + permalinkInstalled + " label=" + labelInstalled
-                + " savehook=" + ThreadsVideoSave.isSaveHookInstalled());
-        // v3.34: read-only sampler on the cache read window (see
-        // installCacheReadSampler) — diagnostic only, no filtering.
-        installCacheReadSampler();
-        // v3.35: read-only sampler on the row pipeline (see
-        // installRowSampler) — diagnostic only, no filtering.
-        installRowSampler();
-        // Retry the video-download hook install in case the use-case
-        // class was not loadable at init() time (init is idempotent).
-        ThreadsVideoSave.init(appLoader);
-        if (boundaryInstalled || pandoInstalled || permalinkInstalled || labelInstalled) {
+        // Retry the video-download/restrict hook install in case the
+        // classes were not loadable at init() time (init is
+        // idempotent) — before the layers line so it reports truth.
+        try {
+            ThreadsVideoSave.init(appLoader);
+        } catch (Throwable t) {
+            log("video save init error: " + t);
+        }
+        log("layers: boundary=" + boundaryInstalled
+                + " pando=" + pandoInstalled
+                + " permalink=" + permalinkInstalled
+                + " label=" + labelInstalled
+                + " savehook=" + ThreadsVideoSave.isSaveHookInstalled()
+                + " restricthook=" + ThreadsVideoSave.isRestrictHookInstalled());
+        // Row-mapper sponsored filter (cold-start cached ads).
+        try {
+            installRowFilter();
+        } catch (Throwable t) {
+            log("row filter install error: " + t);
+        }
+        if (boundaryInstalled || pandoInstalled
+                || permalinkInstalled || labelInstalled) {
             toastOnce("Zen：去广告已就位");
         } else {
             log("no Threads ad-block layer installed");
@@ -569,12 +718,10 @@ public final class ThreadsHook {
                 final List<Integer> listArgs = m.listArgIndices;
                 final boolean returnsList =
                         "Ljava/util/List;".equals(m.returnDesc);
-                final String tag = shortBoundaryTag(m);
                 hookWithParams(clazz, m.methodName, params,
                         new XC_MethodHook() {
                             @Override
                             protected void beforeHookedMethod(MethodHookParam param) {
-                                logBoundaryFire(tag, param);
                                 sanitizeBoundaryArgs(param, listArgs);
                             }
 
@@ -606,13 +753,11 @@ public final class ThreadsHook {
                 Class<?> clazz = Class.forName(m.className, false, appLoader);
                 final List<Integer> listArgs = new ArrayList<Integer>();
                 listArgs.add(2);
-                final String tag = shortBoundaryTag(m);
                 XposedHelpers.findAndHookMethod(clazz, m.methodName,
                         int.class, int.class, java.util.List.class,
                         new XC_MethodHook() {
                             @Override
                             protected void beforeHookedMethod(MethodHookParam param) {
-                                logBoundaryFire(tag, param);
                                 sanitizeBoundaryArgs(param, listArgs);
                             }
 
@@ -632,245 +777,53 @@ public final class ThreadsHook {
         log("legacy boundary: installed " + installed + "/" + methods.size() + " hooks");
     }
 
-    // ---------- v3.34: cache-read sampler (diagnostic only) ----------
+    // ---------- row-mapper sponsored filter (v3.38, verified) ----------
     //
-    // v3.33 log proved ads bypass every hooked path: all 10 boundary
-    // methods fire but only ever see 1-2 organic THREAD items, and
-    // Pando classified 3200 lists with 0 removals. Offline dex research
-    // (FeedProbe, proper instruction-width decode) proved the 10 are
-    // the COMPLETE set of feed-item-list handlers — no batch method was
-    // missed — and in a warm session the feed is vended 1-2 items at a
-    // time. The one untested path is the cache READ window the UI
-    // actually displays: MainViewModel -> Orchestrator.A02(int) ->
-    // Cache.A0J(int) -> Cache.A07(int)->List. This sampler hooks that
-    // read (afterHookedMethod, READ-ONLY, no filtering, no behaviour
-    // change) and samples what the window contains, so the next log
-    // settles whether ads sit in the cache list or are injected at
-    // render time. Decision rule: samples showing unit=AD/AD4AD or
-    // ad4ad=true -> filter the A07 result in the next build (the
-    // classifier already handles it); all-THREAD samples while ads
-    // are still visible -> render-time injection, sample the row
-    // pipeline next.
-    //
-    // v3.35 (ad-block evidence round 2, diagnostics only — NO
-    // filtering change): the v3.34 cache sampler never fired in its
-    // 30s session, and the v3.33 log proved a real 157-item batch
-    // reached X.3Zo.A00 with zero classifier-flagged ads. Two new
-    // read-only samplers: (a) row pipeline — the mapToFeedRows
-    // combine lambda's row mapper (X.4Fz.A00 in 457,
-    // shape-discovered) is hooked afterHookedMethod; each call logs
-    // the backing item's unit (rowUnitOf unwraps the X.3zX wrapper
-    // to the X.756 payload's unit enum), the feed kind (FOR_YOU
-    // etc.) and the rows produced, first 5 + every 25th
-    // ("row sample: unit=.. kind=.. rows=.."); (b) full-batch unit
-    // distribution — when a boundary list has > 5 items, the unit
-    // values across the WHOLE list are counted ("boundary batch
-    // dist: items=N THREAD=.. AD=.. ?=.."). Both counters also feed
-    // the boundary summary line (rowCalls=/rowAd=). Classifier
-    // unchanged.
-    //
-    // Discovery: BarcelonaFeedCache (unobfuscated in 457) must have
-    // exactly one (int)->List method (verified offline: A07, the only
-    // one; its callers are Cache.A09 and the suspend read Cache.A0J);
-    // otherwise nothing installs. A07 is private — Xposed can still
-    // hook it (findAndHookMethod uses getDeclaredMethods).
-    private static void installCacheReadSampler() {
-        if (!cacheReadInstalled.compareAndSet(false, true)) return;
-        try {
-            Class<?> cache = Class.forName(
-                    "com.instagram.barcelona.feed.data.cache.BarcelonaFeedCache",
-                    false, appLoader);
-            Method target = null;
-            for (Method m : cache.getDeclaredMethods()) {
-                if (m.getParameterTypes().length != 1) continue;
-                if (m.getParameterTypes()[0] != int.class) continue;
-                if (!List.class.isAssignableFrom(m.getReturnType())) continue;
-                if (target != null) {
-                    log("cache read sampler: ambiguous (int)->List methods,"
-                            + " not installing");
-                    return;
-                }
-                target = m;
-            }
-            if (target == null) {
-                log("cache read sampler: no (int)->List method, not installing");
-                return;
-            }
-            final String sig = "BarcelonaFeedCache." + target.getName() + "(int)->List";
-            hookWithParams(cache, target.getName(), new Class<?>[]{int.class},
-                    new XC_MethodHook() {
-                        @Override
-                        protected void afterHookedMethod(MethodHookParam param) {
-                            try {
-                                int n = cacheReadCalls.incrementAndGet();
-                                Object res = param.getResult();
-                                if (!(res instanceof List)) return;
-                                List<?> list = (List<?>) res;
-                                cacheReadTotalItems.addAndGet(list.size());
-                                if (n <= 3 || n % 50 == 0) {
-                                    log("cache read: #" + n + " items=" + list.size());
-                                    int shown = 0;
-                                    for (Object item : list) {
-                                        if (shown >= 3) break;
-                                        log("cache read sample: "
-                                                + ThreadsAdCheck.describeItem(item));
-                                        shown++;
-                                    }
-                                }
-                            } catch (Throwable ignored) {
-                            }
-                        }
-                    });
-            log("cache read sampler installed: " + sig);
-        } catch (Throwable t) {
-            log("cache read sampler failed: " + t);
-        }
-    }
+    // Cold-start/disk-cache-restored items bypass the boundary write
+    // hooks but must pass the row mapper the feed's mapToFeedRows
+    // pipeline calls once per item (shape-discovered, see
+    // ThreadsDexScan). Before-hook: if the app's own sponsored chain
+    // (ThreadsAdCheck.isSponsoredRowItem) proves the item sponsored,
+    // return no rows; everything else passes untouched (fail-open).
+    // This MUST live on the row mapper itself: v3.37 mistakenly
+    // placed the check in Application.attach, whose arg0 is a
+    // Context, so the chain was installed but never evaluated.
+    private static final AtomicBoolean rowFilterInstalled =
+            new AtomicBoolean(false);
 
-    // ---------- v3.35: row-pipeline sampler (diagnostic only) ----------
-    //
-    // The v3.34 cache-read sampler never fired in its 30s session,
-    // and the v3.33 log proved a real 157-item batch reached a hooked
-    // boundary (X.3Zo.A00) with zero classifier-flagged ads — so
-    // either ads are injected at render time (row building) or the
-    // classifier is blind to Play-variant ad items. This sampler
-    // hooks the row mapper the feed's mapToFeedRows pipeline calls
-    // once per item (X.4Fz.A00 in 457, discovered by shape from the
-    // combine lambda — see ThreadsDexScan) and logs, read-only, the
-    // backing item's unit (via ThreadsAdCheck.rowUnitOf: unwrap the
-    // X.3zX wrapper, read the payload's unit-type enum), the feed
-    // kind (FOR_YOU etc., the mapper's enum parameter), and how many
-    // rows the item produced. No filtering, no behaviour change.
-    // Decision rule: row samples showing unit=AD/AD4AD while ads are
-    // visible -> render-time injection confirmed, next build hooks
-    // the row path; all-THREAD rows + a boundary batch dist showing
-    // AD>0 -> ads ARE in the lists and the classifier is blind.
-    private static void installRowSampler() {
-        if (!rowSamplerInstalled.compareAndSet(false, true)) return;
+    private static void installRowFilter() {
+        if (rowFilterInstalled.get()) return;
         if (scanResult == null || scanResult.rowMapper == null) {
-            log("row sampler: no validated row mapper, not installing");
+            log("row filter: no validated row mapper, not installing");
             return;
         }
         final ThreadsDexScan.MethodRef m = scanResult.rowMapper;
-        final int unitArg = scanResult.rowMapperUnitArg;
         try {
             Class<?> clazz = Class.forName(m.className, false, appLoader);
             Class<?>[] params = resolveParams(m);
             hookWithParams(clazz, m.methodName, params,
                     new XC_MethodHook() {
                         @Override
-                        protected void afterHookedMethod(MethodHookParam param) {
+                        protected void beforeHookedMethod(MethodHookParam param) {
                             try {
-                                int n = rowCalls.incrementAndGet();
-                                String unit = "?";
-                                String kind = "?";
-                                int rows = -1;
-                                try {
-                                    if (param.args != null && param.args.length > 0) {
-                                        unit = ThreadsAdCheck.rowUnitOf(param.args[0]);
-                                    }
-                                    if (param.args != null && unitArg >= 0
-                                            && unitArg < param.args.length
-                                            && param.args[unitArg] instanceof Enum) {
-                                        kind = ((Enum<?>) param.args[unitArg]).name();
-                                    }
-                                } catch (Throwable ignored) {
-                                }
-                                try {
-                                    Object res = param.getResult();
-                                    if (res instanceof List) {
-                                        rows = ((List<?>) res).size();
-                                    }
-                                } catch (Throwable ignored) {
-                                }
-                                if (ThreadsAdCheck.isAdUnitName(unit)) {
-                                    rowAdUnits.incrementAndGet();
-                                }
-                                if (n <= 5 || n % 25 == 0) {
-                                    log("row sample: unit=" + unit + " kind=" + kind
-                                            + " rows=" + rows);
+                                if (param.args != null && param.args.length > 0
+                                        && ThreadsAdCheck.isSponsoredRowItem(
+                                                param.args[0])) {
+                                    // Mutable empty list: a caller
+                                    // that adds to the result must
+                                    // not crash on an unmodifiable
+                                    // Collections.emptyList().
+                                    param.setResult(new ArrayList<Object>());
                                 }
                             } catch (Throwable ignored) {
                             }
                         }
                     });
-            log("row sampler installed: " + m + " unitArg=" + unitArg);
+            rowFilterInstalled.set(true);
+            log("row filter installed: " + m
+                    + " chain=" + ThreadsAdCheck.rowSponsoredChainInstalled());
         } catch (Throwable t) {
-            log("row sampler failed: " + t);
-        }
-    }
-
-    // Short tag for a boundary candidate, e.g. "BarcelonaFeedCache.A01".
-    private static String shortBoundaryTag(ThreadsDexScan.MethodRef m) {
-        String c = m.className;
-        int dot = c.lastIndexOf('.');
-        return (dot >= 0 ? c.substring(dot + 1) : c) + "." + m.methodName;
-    }
-
-    // v3.32 instrumentation: prove whether each installed boundary
-    // method is ever CALLED on the feed path, and what unit types the
-    // items actually carry. First 3 firings per method log the call
-    // (with item count) plus a sample of up to 3 items (class / unit
-    // name+toString / Ad4ad field / classifier verdict); every 50th
-    // firing per method and every 50th firing overall log a counters
-    // summary. Without this the log cannot distinguish "method never
-    // called" (wrong boundary target) from "classifier blind" (ad
-    // items present but unrecognised). Never throws.
-    private static void logBoundaryFire(String tag, XC_MethodHook.MethodHookParam param) {
-        try {
-            AtomicInteger per = boundaryFireCounts.get(tag);
-            if (per == null) {
-                per = new AtomicInteger(0);
-                AtomicInteger prev = boundaryFireCounts.putIfAbsent(tag, per);
-                if (prev != null) per = prev;
-            }
-            int n = per.incrementAndGet();
-            int total = boundaryFireTotal.incrementAndGet();
-            int items = 0;
-            List<?> firstList = null;
-            if (param.args != null) {
-                for (Object a : param.args) {
-                    if (a instanceof List) {
-                        List<?> l = (List<?>) a;
-                        items += l.size();
-                        if (firstList == null && !l.isEmpty()) firstList = l;
-                    }
-                }
-            }
-            if (n <= 3 || n % 50 == 0) {
-                log("boundary fired: " + tag + " #" + n + " items=" + items);
-            }
-            if (n <= 3 && firstList != null) {
-                int shown = 0;
-                for (Object item : firstList) {
-                    if (shown >= 3) break;
-                    log("boundary sample: " + ThreadsAdCheck.describeItem(item));
-                    shown++;
-                }
-            }
-            // v3.35: full-batch unit distribution — when a batch has
-            // more than 5 items, count the unit value across the
-            // WHOLE list (not just the first 3 samples). A 157-item
-            // batch with zero AD units proves the classifier is not
-            // the problem; AD>0 proves ads ARE in the lists and the
-            // classifier is blind. Read-only, same unit value the
-            // classifier reads (ThreadsAdCheck.unitNameOf).
-            if (firstList != null && firstList.size() > 5) {
-                log("boundary batch dist: "
-                        + ThreadsAdCheck.batchUnitDistribution(firstList));
-            }
-            if (total % 50 == 0) {
-                log("boundary summary: fired=" + total + " removed=" + boundaryRemoved.get()
-                        + " pandoCalls=" + pandoCalls.get()
-                        + " pandoRemoved=" + pandoRemoved.get()
-                        + " permalink=" + permalinkShort.get()
-                        + " labelHidden=" + labelHidden.get()
-                        + " cacheRead=" + cacheReadCalls.get()
-                        + " cacheItems=" + cacheReadTotalItems.get()
-                        + " rowCalls=" + rowCalls.get()
-                        + " rowAd=" + rowAdUnits.get());
-            }
-        } catch (Throwable ignored) {
+            log("row filter failed: " + t);
         }
     }
 
@@ -892,14 +845,6 @@ public final class ThreadsHook {
                 int removed = list.size() - kept.size();
                 if (removed > 0) {
                     param.args[idx] = kept;
-                    boundaryRemoved.addAndGet(removed);
-                    int n = boundaryBatches.incrementAndGet();
-                    if (n <= 5 || n % 100 == 0) {
-                        log("boundary batch #" + n + ": removed "
-                                + removed + " ad items");
-                    }
-                } else {
-                    boundaryBatches.incrementAndGet();
                 }
             }
         } catch (Throwable t) {
@@ -919,11 +864,7 @@ public final class ThreadsHook {
                     if (idx < 0 || idx >= param.args.length) continue;
                     Object arg = param.args[idx];
                     if (!(arg instanceof List)) continue;
-                    int removed = ThreadsAdCheck.removeAdsInPlace((List<?>) arg);
-                    if (removed > 0) {
-                        boundaryRemoved.addAndGet(removed);
-                        log("boundary after: removed " + removed + " late ad items");
-                    }
+                    ThreadsAdCheck.removeAdsInPlace((List<?>) arg);
                 }
             }
             if (returnsList && param.getResult() instanceof List) {
@@ -932,99 +873,13 @@ public final class ThreadsHook {
                 int removed = res.size() - kept.size();
                 if (removed > 0) {
                     param.setResult(kept);
-                    boundaryRemoved.addAndGet(removed);
-                    log("boundary result: removed " + removed + " ad items");
                 }
             }
         } catch (Throwable ignored) {
         }
     }
 
-    // ---------- layer 2: Pando ----------
-
-    private static void installPandoLayer() {
-        try {
-            Class<?> tree = Class.forName(PANDO_CLASS, false, appLoader);
-            Set<String> names = new HashSet<String>();
-            for (Method m : tree.getDeclaredMethods()) {
-                if (List.class.isAssignableFrom(m.getReturnType())
-                        && !Modifier.isAbstract(m.getModifiers())
-                        && !Modifier.isNative(m.getModifiers())
-                        && !Modifier.isStatic(m.getModifiers())) {
-                    names.add(m.getName());
-                }
-            }
-            for (final String name : names) {
-                try {
-                    XposedBridge.hookAllMethods(tree, name, new XC_MethodHook() {
-                        @Override
-                        protected void afterHookedMethod(MethodHookParam param) {
-                            try {
-                                Object res = param.getResult();
-                                if (!(res instanceof List)) return;
-                                List<?> list = (List<?>) res;
-                                if (list.isEmpty()) return;
-                                Object first = list.get(0);
-                                if (first == null || first instanceof String
-                                        || first instanceof Number
-                                        || first instanceof Boolean) {
-                                    return; // primitive list, not feed items
-                                }
-                                // v3.32: count every object list that
-                                // reaches classification, so the diag
-                                // can prove the layer is alive even
-                                // when nothing is removed.
-                                int calls = pandoCalls.incrementAndGet();
-                                // v3.33: sample what the layer actually
-                                // sees — the 05:39 log proved it
-                                // classifies 200 lists and removes 0,
-                                // but never showed one item. First 3
-                                // classified lists + every 200th: up
-                                // to 3 items each via describeItem, so
-                                // the next log reveals what ad trees
-                                // look like in the Play variant.
-                                if (calls <= 3 || calls % 200 == 0) {
-                                    int shown = 0;
-                                    for (Object item : list) {
-                                        if (shown >= 3) break;
-                                        log("pando sample: "
-                                                + ThreadsAdCheck.describeItem(item));
-                                        shown++;
-                                    }
-                                }
-                                if (calls % 200 == 0) {
-                                    log("pando: calls=" + calls
-                                            + " removed=" + pandoRemoved.get());
-                                }
-                                int removed = ThreadsAdCheck.removeAdsInPlace(list);
-                                if (removed > 0) {
-                                    int total = pandoRemoved.addAndGet(removed);
-                                    int hits = pandoHits.incrementAndGet();
-                                    if (hits <= 5 || total % 50 == 0) {
-                                        log("pando: removed " + removed
-                                                + " ad items (total " + total + ")");
-                                    }
-                                }
-                            } catch (Throwable ignored) {
-                            }
-                        }
-                    });
-                } catch (Throwable t) {
-                    log("pando hook failed for " + name + ": " + t);
-                }
-            }
-            if (!names.isEmpty()) {
-                pandoInstalled = true;
-                log("pando installed: " + names.size() + " accessor names: " + names);
-            } else {
-                log("pando: no List accessors found on TreeJNI");
-            }
-        } catch (Throwable t) {
-            log("pando layer failed: " + t);
-        }
-    }
-
-    // ---------- layer 3: permalink reply-ads ----------
+    // ---------- permalink reply-ads ----------
 
     // The (UseCase, List) step of PermalinkAdsUseCase validates and
     // places reply-ad candidates. Replace its candidate list with an
@@ -1043,13 +898,7 @@ public final class ThreadsHook {
                                 if (param.args == null || param.args.length < 2) return;
                                 Object arg = param.args[1];
                                 if (!(arg instanceof List)) return;
-                                int n = ((List<?>) arg).size();
                                 param.args[1] = new ArrayList<Object>();
-                                int c = permalinkShort.incrementAndGet();
-                                if (c <= 5) {
-                                    log("permalink candidates cleared (was "
-                                            + n + ") #" + c);
-                                }
                             } catch (Throwable ignored) {
                             }
                         }
@@ -1073,11 +922,10 @@ public final class ThreadsHook {
                     new XC_MethodHook() {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) {
-                            int n = permalinkShort.incrementAndGet();
-                            if (n <= 5) {
-                                log("permalink fetch short-circuited #" + n);
+                            try {
+                                param.setResult(null);
+                            } catch (Throwable ignored) {
                             }
-                            param.setResult(null);
                         }
                     });
             permalinkInstalled = true;
@@ -1087,23 +935,102 @@ public final class ThreadsHook {
         }
     }
 
-    // ---------- layer 4: rendered "Sponsored"/"Ad" label ----------
+    // ---------- layer: Pando tree lists (restored v3.39) ----------
+
+    // Hook TreeJNI List-returning accessors; filter ad trees out of
+    // returned lists in place. Fail-open, never throws into host.
+    private static void installPandoLayer() {
+        try {
+            Class<?> tree = Class.forName("com.facebook.pando.TreeJNI",
+                    false, appLoader);
+            Set<String> names = new HashSet<String>();
+            for (Method m : tree.getDeclaredMethods()) {
+                if (!List.class.isAssignableFrom(m.getReturnType())) continue;
+                int mod = m.getModifiers();
+                if (Modifier.isAbstract(mod) || Modifier.isNative(mod)
+                        || Modifier.isStatic(mod)) continue;
+                names.add(m.getName());
+            }
+            int hooked = 0;
+            for (String name : names) {
+                try {
+                    XposedBridge.hookAllMethods(tree, name, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                Object res = param.getResult();
+                                if (!(res instanceof List)) return;
+                                List<?> list = (List<?>) res;
+                                if (list.isEmpty()) return;
+                                Object first = list.get(0);
+                                if (first == null || first instanceof String
+                                        || first instanceof Number
+                                        || first instanceof Boolean) return;
+                                int calls = pandoCalls.incrementAndGet();
+                                if (calls <= 3 || calls % 200 == 0) {
+                                    int shown = 0;
+                                    for (Object o : list) {
+                                        if (shown >= 3) break;
+                                        log("pando sample: "
+                                                + ThreadsAdCheck.describeItem(o));
+                                        shown++;
+                                    }
+                                }
+                                if (calls % 200 == 0) {
+                                    log("pando: calls=" + calls
+                                            + " removed=" + pandoRemoved.get());
+                                }
+                                int removed = ThreadsAdCheck
+                                        .removeAdsInPlace(list);
+                                if (removed > 0) {
+                                    int total = pandoRemoved.addAndGet(removed);
+                                    int hits = pandoHits.incrementAndGet();
+                                    if (hits <= 5 || total % 50 == 0) {
+                                        log("pando: removed " + removed
+                                                + " ad items (total " + total + ")");
+                                    }
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+                    hooked++;
+                } catch (Throwable t) {
+                    log("pando hook failed for " + name + ": " + t);
+                }
+            }
+            if (hooked == 0) {
+                log("pando: no List accessors found on TreeJNI");
+            } else {
+                pandoInstalled = true;
+                log("pando installed: " + hooked + " accessor names: " + names);
+            }
+        } catch (Throwable t) {
+            log("pando layer failed: " + t);
+        }
+    }
+
+    // ---------- layer: rendered Sponsored label (restored v3.39) ----------
 
     private static void installLabelLayer() {
         try {
-            XposedBridge.hookAllMethods(TextView.class, "setText", new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    try {
-                        if (param.args == null || param.args.length == 0) return;
-                        if (!(param.args[0] instanceof CharSequence)) return;
-                        String s = param.args[0].toString().trim();
-                        if (!"Sponsored".equals(s) && !"Ad".equals(s)) return;
-                        hideAdCard((TextView) param.thisObject);
-                    } catch (Throwable ignored) {
-                    }
-                }
-            });
+            XposedBridge.hookAllMethods(TextView.class, "setText",
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                if (param.args == null
+                                        || param.args.length == 0) return;
+                                Object arg = param.args[0];
+                                if (!(arg instanceof CharSequence)) return;
+                                String text = arg.toString().trim();
+                                if (!"Sponsored".equals(text)
+                                        && !"Ad".equals(text)) return;
+                                hideAdCard((TextView) param.thisObject);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
             labelInstalled = true;
             log("label layer installed");
         } catch (Throwable t) {
@@ -1112,75 +1039,81 @@ public final class ThreadsHook {
     }
 
     private static void hideAdCard(final TextView tv) {
-        new Handler(Looper.getMainLooper()).post(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    if (labelDone.containsKey(tv)) return;
-                    final Runnable hide = new Runnable() {
-                        @Override
-                        public void run() {
-                            try {
-                                if (labelDone.containsKey(tv)) return;
-                                labelDone.put(tv, Boolean.TRUE);
-                                View card = findAdCard(tv);
-                                if (card != null) {
-                                    card.setVisibility(View.GONE);
-                                    int n = labelHidden.incrementAndGet();
-                                    if (n <= 5) log("label: hid ad card #" + n);
+        try {
+            new Handler(Looper.getMainLooper()).post(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        if (labelDone.containsKey(tv)) return;
+                        final Runnable hide = new Runnable() {
+                            @Override
+                            public void run() {
+                                try {
+                                    if (labelDone.containsKey(tv)) return;
+                                    labelDone.put(tv, Boolean.TRUE);
+                                    View card = findAdCard(tv);
+                                    if (card != null) {
+                                        card.setVisibility(View.GONE);
+                                        int n = labelHidden.incrementAndGet();
+                                        if (n <= 5) {
+                                            log("label: hid ad card #" + n);
+                                        }
+                                    }
+                                } catch (Throwable ignored) {
                                 }
-                            } catch (Throwable ignored) {
                             }
-                        }
-                    };
-                    if (tv.isAttachedToWindow()) {
-                        tv.post(hide);
-                    } else {
-                        tv.addOnAttachStateChangeListener(
-                                new View.OnAttachStateChangeListener() {
-                                    @Override
-                                    public void onViewAttachedToWindow(View v) {
-                                        v.removeOnAttachStateChangeListener(this);
-                                        v.post(hide);
-                                    }
+                        };
+                        if (tv.isAttachedToWindow()) {
+                            tv.post(hide);
+                        } else {
+                            tv.addOnAttachStateChangeListener(
+                                    new View.OnAttachStateChangeListener() {
+                                        @Override
+                                        public void onViewAttachedToWindow(View v) {
+                                            try {
+                                                v.removeOnAttachStateChangeListener(this);
+                                                v.post(hide);
+                                            } catch (Throwable ignored) {
+                                            }
+                                        }
 
-                                    @Override
-                                    public void onViewDetachedFromWindow(View v) {
-                                    }
-                                });
+                                        @Override
+                                        public void onViewDetachedFromWindow(View v) {
+                                        }
+                                    });
+                        }
+                    } catch (Throwable ignored) {
                     }
-                } catch (Throwable ignored) {
                 }
-            }
-        });
+            });
+        } catch (Throwable ignored) {
+        }
     }
 
-    // The feed card is the RecyclerView item root holding the label; if no
-    // RecyclerView ancestor exists, fall back to the highest wide/tall
-    // ancestor below the decor view. Returns null if nothing card-like.
-    private static View findAdCard(View label) {
+    // Walk up from the label to the card-sized ancestor (wide and
+    // tall enough to be a feed card); stop at RecyclerView/DecorView.
+    private static View findAdCard(View start) {
         try {
-            DisplayMetrics dm = label.getResources().getDisplayMetrics();
-            int sw = dm.widthPixels;
-            int sh = dm.heightPixels;
-            View cur = label;
-            View fallback = null;
+            int widthPixels = start.getResources().getDisplayMetrics().widthPixels;
+            int heightPixels = start.getResources().getDisplayMetrics().heightPixels;
+            View best = null;
+            View cur = start;
             while (cur.getParent() instanceof View) {
                 View parent = (View) cur.getParent();
-                if (parent.getClass().getName().contains("RecyclerView")) {
-                    return cur;
+                String parentName = parent.getClass().getName();
+                if (parentName.contains("RecyclerView")) return cur;
+                if (parentName.contains("DecorView")) break;
+                if (parent instanceof ViewGroup
+                        && parent.getWidth() >= widthPixels * 0.85
+                        && parent.getHeight() >= heightPixels * 0.2) {
+                    best = parent;
                 }
                 cur = parent;
-                if (cur.getClass().getName().contains("DecorView")) break;
-                if (cur instanceof ViewGroup) {
-                    if (cur.getWidth() >= sw * 0.85 && cur.getHeight() >= sh * 0.20) {
-                        fallback = cur; // highest matching ancestor wins
-                    }
-                }
             }
-            return fallback;
+            return best;
         } catch (Throwable ignored) {
             return null;
         }
     }
+
 }

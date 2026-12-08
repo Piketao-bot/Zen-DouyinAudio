@@ -4,9 +4,10 @@
 
 - **抖音**：复制链接，即自动把视频的原声音频保存下来。没有界面按钮，不用分享到第三方 App，复制完该干嘛干嘛，音频在后台存好。
 - **小红书**：分享面板里多一个「保存音频」按钮，点一下即把当前笔记的音频存下来（作者禁止保存的笔记也可以）。
-- **Threads**：自动过滤信息流里的广告帖子，推荐内容不受影响；视频帖子点「复制链接」即保存视频。
+- **Threads**：自动过滤广告帖子，推荐内容不受影响；
+  「保存」存视频，「限制」存音频，音量自动增强。
 
-An LSPosed module for Douyin (TikTok CN), Xiaohongshu and Threads: auto-save Douyin audio in the background, save Xiaohongshu audio from the share panel, filter Threads feed ads and save Threads videos.
+An LSPosed module for Douyin (TikTok CN), Xiaohongshu and Threads: auto-save Douyin audio in the background, save Xiaohongshu audio from the share panel, filter Threads feed ads, save Threads videos and audio with loudness enhancement.
 
 ## 说明
 
@@ -36,10 +37,19 @@ An LSPosed module for Douyin (TikTok CN), Xiaohongshu and Threads: auto-save Dou
 
 ### Threads 部分
 
-- **四层过滤**：信息流边界、数据层、详情页广告请求、已渲染标签兜底，多层拦截
-- **只拦广告**：按广告类型识别，只过滤广告帖子，推荐内容（Suggested / Netego）不受影响
-- **保存视频**：视频帖子点分享面板或 ••• 菜单的「复制链接」，自动把视频存到 **Movies/Threads**；纯文字/图片帖子不受影响
-- **自动适配版本**：运行时按特征现找挂钩点，不锁死 Threads 版本
+- **过滤广告**：新刷的、缓存的广告都拦
+- **只拦广告**：推荐内容不受影响
+- **保存视频**：••• 菜单点「保存」
+  视频存到 **Movies/Threads**
+  转发、引用视频也能存
+- **保存音频**：••• 菜单点「限制」
+  音频存到 **音乐 / Threads**
+  不会真的限制对方
+- **音量增强**：视频、音频都自动增强
+  不破坏音频，音量拉到最大
+  本来就响的原样保存
+- **自动适配版本**：运行时按特征现找挂钩点
+  不锁死 Threads 版本
 
 ## 安装
 
@@ -55,7 +65,9 @@ An LSPosed module for Douyin (TikTok CN), Xiaohongshu and Threads: auto-save Dou
 
 小红书：打开视频笔记 → 分享 → 点「Zen · 保存音频」。看到「音频已保存到 音乐/Xiaohongshu」即完成。
 
-Threads：直接刷信息流，广告帖子会被过滤掉。视频帖子：点分享面板或 ••• 菜单的「复制链接」，视频存到 Movies/Threads。
+Threads：直接刷信息流，广告会被过滤。
+视频帖子点 ••• 菜单「保存」存视频，
+点「限制」存音频。
 
 ## 环境要求
 
@@ -74,7 +86,10 @@ Threads：直接刷信息流，广告帖子会被过滤掉。视频帖子：点�
 
 小红书部分：在分享面板注入按钮；点击后按文件密钥前缀把音频流绑定到当前笔记，下载后走同一套音量增强管线，经 MediaStore 发布到 `Music/Xiaohongshu`。全部处理均在本机完成。
 
-Threads 部分：在信息流交给缓存前过滤掉广告项，并拦截数据层与详情页的广告请求。保存视频：拦截「复制链接」操作，直接取帖子的视频地址下载。
+Threads 部分：按广告标记过滤信息流，
+缓存里恢复的广告在显示前拦下。
+「保存」取视频地址下载并增强音量，
+「限制」提取音频并增强音量。
 
 ## 构建
 

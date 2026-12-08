@@ -43,7 +43,7 @@
 // "video_versions" / "carousel_media"), so a rename across Threads
 // updates is tolerated. If the copy-link use case loses its Media
 // param in a future version, the hook simply does not install
-// (fail-safe, logged to ZenThreadsDiag.txt).
+// (fail-safe, fail-open).
 //
 // NESTED MEDIA (v3.34) — verified against the real 457 dex, offline:
 //   * Media has exactly ONE no-arg accessor returning a Media: A32,
@@ -121,7 +121,33 @@
 // Threads_<shortcode>_<ts>.mp4 (shortcode from the copied post URL;
 // _2 retry on insert-null, same ROM quirk as XHS), progress pill
 // delayed ~1.2s (appears only if still running) with % + ETA in the
-// download phase, success toast. No loudness processing (video).
+// download phase, success toast. Since v3.42 the saved video also
+// gets the Douyin/XHS loudness lift on its audio track (original
+// video track copied, never re-encoded; any failure or no-lift
+// decision keeps the downloaded MP4 untouched).
+//
+// RESTRICT -> SAVE AUDIO (v3.39) — the ... menu's 限制 item is
+// replaced: tapping it saves the post's audio and the restrict
+// action never happens (menu label stays 限制; relabeling would
+// need a global string-resource hook that would also rename real
+// restrict entries elsewhere). Offline 457 evidence: the restrict
+// click is a merged-lambda handler (X.Oyv.invoke) capturing the
+// PostActionMenuViewModel (X.9YX, the only class with both
+// SaveRepository and IntegrityDelegate fields), a Context and the
+// restrict state (X.DKg); it calls the restrict helper X.Dxj
+// A01/A02 directly. Profile/comment/DM restrict flows use other
+// handlers and never capture the view model, so hooking that one
+// lambda and gating on the captured view-model + state instances
+// intercepts ONLY the post-menu restrict tap, before any restrict
+// network/state change. Discovery is shape-based in
+// ThreadsDexScan.validateRestrict (exactly-one or no hook); the
+// Media comes from the view model's subject field (Subject.Media
+// holds the post Media), then the same candidate resolution as
+// video save (direct/carousel/repost/quote/dash) feeds the audio
+// pipeline: verified download, loudness lift (RMS 0.30, gain cap
+// 10x, tanh limiter), AAC-LC 192k/128k, lossless remux fallback,
+// Music/Threads .m4a. The sheet is dismissed via the view model's
+// own dismiss method (discovered from the Save handler).
 package com.zen.douyinaudio;
 
 import android.app.Activity;
@@ -129,6 +155,11 @@ import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
 import android.graphics.Color;
+import android.media.MediaCodec;
+import android.media.MediaCodecInfo;
+import android.media.MediaExtractor;
+import android.media.MediaFormat;
+import android.media.MediaMuxer;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
@@ -143,9 +174,9 @@ import android.widget.Toast;
 
 import java.io.BufferedOutputStream;
 import java.io.File;
+import java.io.FileWriter;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
-import java.io.FileWriter;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.reflect.Field;
@@ -153,6 +184,7 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.ByteBuffer;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
@@ -174,8 +206,8 @@ public class ThreadsVideoSave {
     // unobfuscated). Hooked by shape, never by obfuscated method name.
     private static final String SAVE_REPO_CLASS =
             "com.instagram.barcelona.save.data.SaveRepository";
-    private static final String DIAG_FILE = "ZenThreadsDiag.txt";
     private static final String REL_DIR = "Movies/Threads";
+    private static final String REL_DIR_AUDIO = "Music/Threads";
     private static final int MAX_VIDEOS = 10;
     // Per-post dedup window: one tap can reach both save hooks, and a
     // folder-confirm could reach the save op again — same post saves
@@ -189,12 +221,21 @@ public class ThreadsVideoSave {
     private static volatile boolean saveToggleInstalled;
     private static volatile boolean saveOpInstalled;
 
-    // Which Context source supplied the app Context first (diag only).
-    private static final java.util.concurrent.atomic.AtomicBoolean contextSourceLogged =
-            new java.util.concurrent.atomic.AtomicBoolean(false);
-
     static boolean isSaveHookInstalled() {
         return saveToggleInstalled || saveOpInstalled;
+    }
+
+    // v3.39 restrict replacement state (see header).
+    private static volatile boolean restrictInstalled;
+    private static volatile boolean restrictNotInstallingLogged;
+    private static volatile Class<?> restrictVmClass;
+    private static volatile Class<?> restrictStateClass;
+    private static volatile Method restrictDismissMethod;
+    private static volatile Object kotlinUnit;
+    private static volatile boolean kotlinUnitResolved;
+
+    static boolean isRestrictHookInstalled() {
+        return restrictInstalled;
     }
     private static volatile Activity lastActivity;
 
@@ -203,6 +244,9 @@ public class ThreadsVideoSave {
     // Package-visible so the JVM tests can inject fakes.
     static volatile Method videoVersionsMethod;
     static volatile Method carouselMethod;
+    // v3.36: dash manifest accessor (457: A7v, "video_dash_manifest"),
+    // scan-discovered like the two above. Package-visible for tests.
+    static volatile Method dashMethod;
     private static volatile boolean accessorsResolved;
 
     // Nested-Media fallback accessors (v3.34), resolved lazily by
@@ -237,9 +281,22 @@ public class ThreadsVideoSave {
         loader = cl;
         if (!inited) {
             inited = true;
-            hookActivityResume();
+            try {
+                hookActivityResume();
+            } catch (Throwable t) {
+                log("activity hook init error: " + t);
+            }
         }
-        installSaveHook();
+        try {
+            installSaveHook();
+        } catch (Throwable t) {
+            log("save hook init error: " + t);
+        }
+        try {
+            installRestrictHook();
+        } catch (Throwable t) {
+            log("restrict hook init error: " + t);
+        }
     }
 
     private static void hookActivityResume() {
@@ -268,7 +325,11 @@ public class ThreadsVideoSave {
     static volatile Method mediaIdMethod;
 
     // Per-post dedup: key -> timestamp of the last save request.
+    // Audio (v3.39 restrict replacement) dedups separately from
+    // video, so saving one does not block the other.
     private static final java.util.concurrent.ConcurrentHashMap<String, Long> recentSaves =
+            new java.util.concurrent.ConcurrentHashMap<String, Long>();
+    private static final java.util.concurrent.ConcurrentHashMap<String, Long> recentAudioSaves =
             new java.util.concurrent.ConcurrentHashMap<String, Long>();
 
     // Toggle entry shape (457: A0O): instance, void, 8 params, Media
@@ -367,8 +428,11 @@ public class ThreadsVideoSave {
                         // trivially safe, and it stops the save
                         // coroutine (and any folder sheet) from ever
                         // starting. Download first, then block.
-                        if (onSaveTap(param, 1)) {
-                            param.setResult(null);
+                        try {
+                            if (onSaveTap(param, 1)) {
+                                param.setResult(null);
+                            }
+                        } catch (Throwable ignored) {
                         }
                     }
                 });
@@ -393,8 +457,11 @@ public class ThreadsVideoSave {
                         // The toggle caller discards the result after
                         // the COROUTINE_SUSPENDED check, so FALSE is
                         // safe there too.
-                        if (onSaveTap(param, 3)) {
-                            param.setResult(Boolean.FALSE);
+                        try {
+                            if (onSaveTap(param, 3)) {
+                                param.setResult(Boolean.FALSE);
+                            }
+                        } catch (Throwable ignored) {
                         }
                     }
                 });
@@ -461,7 +528,6 @@ public class ThreadsVideoSave {
                     && m.getReturnType() == String.class) {
                 m.setAccessible(true);
                 mediaIdMethod = m;
-                log("media id accessor: " + r.mediaIdMethod);
             }
         } catch (Throwable ignored) {
         }
@@ -504,7 +570,6 @@ public class ThreadsVideoSave {
         try {
             String key = computeDedupKey(media, shortcode);
             if (key != null && isRecentlySaved(key, System.currentTimeMillis())) {
-                log("save skipped: already saved");
                 return;
             }
             startSave(media, shortcode, key);
@@ -513,14 +578,213 @@ public class ThreadsVideoSave {
         }
     }
 
+    // ---------- trigger: the ... menu's 限制 item (v3.39) ----------
+
+    // Install the restrict-replacement hook (idempotent; safe to
+    // retry from discovery completion). All class names come from
+    // the shape-based dex scan — nothing obfuscated is hard-coded.
+    // No scan result yet (init before discovery) is silent; a scan
+    // that found no unambiguous chain logs once and installs
+    // nothing (restrict keeps its stock behaviour).
+    private static void installRestrictHook() {
+        if (restrictInstalled) return;
+        try {
+            ThreadsDexScan.Result r = ThreadsHook.scanResult;
+            if (r == null) return;
+            if (r.restrictLambdaClass == null || r.restrictVmClass == null
+                    || r.restrictStateClass == null) {
+                if (!restrictNotInstallingLogged) {
+                    restrictNotInstallingLogged = true;
+                    log("restrict hook: no unambiguous chain, not installing"
+                            + " (vm=" + r.restrictVmCandidates
+                            + " helper=" + r.restrictHelperCandidates + ")");
+                }
+                return;
+            }
+            Class<?> lambdaCls = Class.forName(r.restrictLambdaClass, false, loader);
+            Class<?> vmCls = Class.forName(r.restrictVmClass, false, loader);
+            Class<?> stateCls = Class.forName(r.restrictStateClass, false, loader);
+            if (mediaClass == null) {
+                mediaClass = Class.forName(MEDIA_CLASS, false, loader);
+            }
+            resolveMediaIdMethod();
+            Method dismiss = null;
+            if (r.restrictDismissMethod != null) {
+                try {
+                    dismiss = vmCls.getDeclaredMethod(r.restrictDismissMethod);
+                    if (dismiss.getParameterTypes().length != 0
+                            || dismiss.getReturnType() != void.class) {
+                        dismiss = null;
+                    } else {
+                        dismiss.setAccessible(true);
+                    }
+                } catch (Throwable ignored) {
+                    dismiss = null;
+                }
+            }
+            restrictVmClass = vmCls;
+            restrictStateClass = stateCls;
+            restrictDismissMethod = dismiss;
+            ThreadsHook.hookWithParams(lambdaCls, "invoke", new Class<?>[0],
+                    new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    // Gate strictly on the post-menu capture shape:
+                    // the view model + restrict state instances.
+                    // Every other merged-lambda case (profile,
+                    // comment, DM restrict, unrelated lambdas)
+                    // lacks them and runs untouched.
+                    Object[] capture = null;
+                    try {
+                        capture = matchRestrictCapture(param.thisObject,
+                                restrictVmClass, restrictStateClass);
+                        if (capture == null) return;
+                        Object vm = capture[0];
+                        Object media = extractMediaFromVm(vm, mediaClass);
+                        requestAudioSave(media, null);
+                        dismissMenu(vm);
+                        // Function0.invoke returns kotlin.Unit; return
+                        // the real instance so callers never see null.
+                        param.setResult(kotlinUnit());
+                    } catch (Throwable t) {
+                        // Never throw into Threads. If this was the
+                        // post-menu restrict tap, still swallow it
+                        // so the restrict does not happen.
+                        try {
+                            log("restrict tap error: " + t);
+                            if (capture != null) {
+                                param.setResult(kotlinUnit());
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            });
+            restrictInstalled = true;
+            log("restrict hook installed: " + r.restrictLambdaClass
+                    + ".invoke vm=" + r.restrictVmClass
+                    + " state=" + r.restrictStateClass
+                    + " helper=" + r.restrictHelperClass
+                    + " dismiss=" + r.restrictDismissMethod);
+        } catch (Throwable t) {
+            log("restrict hook failed: " + t);
+        }
+    }
+
+    // The post-menu restrict capture: among the lambda's Object
+    // capture fields, one holds the view model and another the
+    // restrict state. Returns {vm, state} or null when either is
+    // absent (not the post-menu restrict tap). Pure logic apart
+    // from reflection, JVM-testable.
+    static Object[] matchRestrictCapture(Object lambda, Class<?> vmCls,
+                                         Class<?> stateCls) {
+        if (lambda == null || vmCls == null || stateCls == null) return null;
+        Object vm = null;
+        Object state = null;
+        try {
+            for (Field f : lambda.getClass().getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers())) continue;
+                if (f.getType() != Object.class) continue;
+                f.setAccessible(true);
+                Object v = f.get(lambda);
+                if (v == null) continue;
+                if (vm == null && vmCls.isInstance(v)) vm = v;
+                else if (state == null && stateCls.isInstance(v)) state = v;
+            }
+        } catch (Throwable ignored) {
+            return null;
+        }
+        if (vm == null || state == null) return null;
+        return new Object[]{vm, state};
+    }
+
+    // The post Media from the view model: its subject field holds a
+    // Subject.Media wrapper with a single Media-typed field (457:
+    // X.DKy.A00). Shape-based: the first field value whose class
+    // declares a Media-typed field. Null when the subject carries
+    // no Media (e.g. a comment subject). Never throws.
+    // JVM-testable.
+    static Object extractMediaFromVm(Object vm, Class<?> mediaCls) {
+        if (vm == null || mediaCls == null) return null;
+        try {
+            for (Field f : vm.getClass().getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers())) continue;
+                f.setAccessible(true);
+                Object subject = f.get(vm);
+                if (subject == null) continue;
+                for (Field sf : subject.getClass().getDeclaredFields()) {
+                    if (Modifier.isStatic(sf.getModifiers())) continue;
+                    if (sf.getType() != mediaCls) continue;
+                    sf.setAccessible(true);
+                    Object media = sf.get(subject);
+                    if (media != null) return media;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static void dismissMenu(Object vm) {
+        try {
+            Method m = restrictDismissMethod;
+            if (m != null && vm != null) m.invoke(vm);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static Object kotlinUnit() {
+        if (!kotlinUnitResolved) {
+            kotlinUnitResolved = true;
+            try {
+                Class<?> unit = Class.forName("kotlin.Unit", false, loader);
+                Field inst = unit.getDeclaredField("INSTANCE");
+                inst.setAccessible(true);
+                kotlinUnit = inst.get(null);
+            } catch (Throwable ignored) {
+                kotlinUnit = null;
+            }
+        }
+        return kotlinUnit;
+    }
+
+    // Audio dedup gate + save entry (v3.39). Separate dedup map
+    // from video; the key is recorded only when a real download
+    // starts, so no-audio posts toast on every tap.
+    private static void requestAudioSave(Object media, String shortcode) {
+        try {
+            if (media == null) {
+                toast("Zen：该帖子没有可保存的音频");
+                return;
+            }
+            String key = computeDedupKey(media, shortcode);
+            if (key != null && isRecentlySavedAudio(key, System.currentTimeMillis())) {
+                return;
+            }
+            startAudioSave(media, shortcode, key);
+        } catch (Throwable t) {
+            log("requestAudioSave error: " + t);
+        }
+    }
+
     // True when this key was recorded within the dedup window.
     // Expired entries are pruned on each check. Pure logic apart
     // from the clock, JVM-testable.
     static boolean isRecentlySaved(String key, long nowMs) {
+        return isRecentlySaved(recentSaves, key, nowMs);
+    }
+
+    static boolean isRecentlySavedAudio(String key, long nowMs) {
+        return isRecentlySaved(recentAudioSaves, key, nowMs);
+    }
+
+    private static boolean isRecentlySaved(
+            java.util.concurrent.ConcurrentHashMap<String, Long> map,
+            String key, long nowMs) {
         if (key == null) return false;
-        Long prev = recentSaves.get(key);
+        Long prev = map.get(key);
         java.util.Iterator<java.util.Map.Entry<String, Long>> it =
-                recentSaves.entrySet().iterator();
+                map.entrySet().iterator();
         while (it.hasNext()) {
             java.util.Map.Entry<String, Long> e = it.next();
             if (nowMs - e.getValue().longValue() >= DEDUP_WINDOW_MS) it.remove();
@@ -531,6 +795,11 @@ public class ThreadsVideoSave {
     static void recordDedup(String key, long nowMs) {
         if (key == null) return;
         recentSaves.put(key, Long.valueOf(nowMs));
+    }
+
+    static void recordAudioDedup(String key, long nowMs) {
+        if (key == null) return;
+        recentAudioSaves.put(key, Long.valueOf(nowMs));
     }
 
     // Dedup key for a post, best source first: the Media id accessor
@@ -596,8 +865,10 @@ public class ThreadsVideoSave {
                 carouselMethod = mediaClass.getDeclaredMethod(r.mediaCarouselMethod);
                 carouselMethod.setAccessible(true);
             }
-            log("media accessors: videoVersions=" + r.mediaVideoVersionsMethod
-                    + " carousel=" + r.mediaCarouselMethod);
+            if (r.mediaDashMethod != null) {
+                dashMethod = mediaClass.getDeclaredMethod(r.mediaDashMethod);
+                dashMethod.setAccessible(true);
+            }
         } catch (Throwable t) {
             log("media accessors failed: " + t);
         }
@@ -607,14 +878,22 @@ public class ThreadsVideoSave {
 
     // Full URL extraction for one post: the Media's own video_versions
     // and carousel children first; if both are empty, the post-model
-    // bridge (reposted, then quoted); if that is empty too, one level
-    // of nested Media (v3.34 fallback — see header). Still empty means
-    // a true non-video post (the caller toasts "该帖子没有视频").
-    // Package-visible so the JVM tests can drive it with fake Medias.
+    // bridge (ALL THREE post-model Medias — reposted, quoted, own —
+    // each direct + carousel + one-level nested, v3.36); if that is
+    // empty too, one level of nested Media off the save Media (v3.34
+    // fallback — see header). Still empty means a true non-video post
+    // (the caller toasts "该帖子没有视频") and a precise per-Media
+    // diagnostic line is logged (v3.36: null/same/video_versions
+    // count/carousel count/nested count/URLs found per Media; never
+    // URLs or full IDs). Package-visible for the JVM tests.
     static List<String> extractVideoUrls(Object media) {
-        List<String> urls = extractDirectVideoUrls(media);
-        if (!urls.isEmpty() || media == null) return urls;
-        urls = extractPostModelVideoUrls(media);
+        List<String> urls = new ArrayList<String>();
+        if (media == null) return urls;
+        MediaProbe direct = probeMedia("direct", media, media);
+        urls.addAll(direct.urls);
+        if (!urls.isEmpty()) return urls;
+        List<MediaProbe> bridgeProbes = new ArrayList<MediaProbe>();
+        urls.addAll(extractPostModelVideoUrls(media, bridgeProbes));
         if (!urls.isEmpty()) return urls;
         resolveNestedMediaAccessors();
         List<Object> nested = extractNestedMedias(media, nestedSingleAccessor,
@@ -626,9 +905,83 @@ public class ThreadsVideoSave {
             }
         }
         if (!urls.isEmpty()) {
-            log("save: video found via nested media (" + nested.size() + " nested)");
+            return urls;
         }
+        direct.nestedCount = nested.size();
         return urls;
+    }
+
+    // One probed Media for extraction + failed-save diagnostics
+    // (v3.36). Counts are -1 when the accessor is unavailable or
+    // threw; nestedCount stays -1 when nesting was not checked
+    // (direct URLs already found). Package-visible for JVM tests.
+    static class MediaProbe {
+        final String label;
+        final Object media;
+        final boolean sameAsSave;
+        int vvCount = -1;
+        int carouselCount = -1;
+        int dashLen = -1;
+        int nestedCount = -1;
+        final List<String> urls = new ArrayList<String>();
+        MediaProbe(String label, Object media, boolean sameAsSave) {
+            this.label = label;
+            this.media = media;
+            this.sameAsSave = sameAsSave;
+        }
+    }
+
+    // Probe one Media: count video_versions / carousel children and
+    // collect URLs (direct + carousel; plus one level of nested
+    // Media when direct is empty and includeNested). Bounded by
+    // MAX_VIDEOS, deduped by URL. Never throws.
+    static MediaProbe probeMedia(String label, Object media, Object saveMedia) {
+        return probeMedia(label, media, saveMedia, false);
+    }
+
+    static MediaProbe probeMedia(String label, Object media, Object saveMedia,
+            boolean includeNested) {
+        MediaProbe p = new MediaProbe(label, media,
+                media != null && saveMedia != null && sameMedia(media, saveMedia));
+        if (media == null) return p;
+        try {
+            if (videoVersionsMethod != null) {
+                List<?> vv = asList(videoVersionsMethod.invoke(media));
+                p.vvCount = vv == null ? -1 : vv.size();
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (carouselMethod != null) {
+                List<?> kids = asList(carouselMethod.invoke(media));
+                p.carouselCount = kids == null ? -1 : kids.size();
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (dashMethod != null) {
+                Object d = dashMethod.invoke(media);
+                p.dashLen = d instanceof String ? ((String) d).length() : -1;
+            }
+        } catch (Throwable ignored) {
+        }
+        for (String u : extractDirectVideoUrls(media)) {
+            if (u != null && !p.urls.contains(u)) p.urls.add(u);
+        }
+        if (p.urls.isEmpty() && includeNested) {
+            resolveNestedMediaAccessors();
+            List<Object> nested = extractNestedMedias(media, nestedSingleAccessor,
+                    nestedListAccessors, mediaClass);
+            p.nestedCount = nested.size();
+            for (Object n : nested) {
+                if (p.urls.size() >= MAX_VIDEOS) break;
+                if (n == media || sameMedia(n, media)) continue;
+                for (String u : extractDirectVideoUrls(n)) {
+                    if (u != null && !p.urls.contains(u)) p.urls.add(u);
+                }
+            }
+        }
+        return p;
     }
 
     // The Media's OWN videos: video_versions (best rendition) plus
@@ -641,6 +994,10 @@ public class ThreadsVideoSave {
                 String best = pickBestRendition(asList(videoVersionsMethod.invoke(media)));
                 if (best != null) urls.add(best);
             }
+            if (urls.isEmpty()) {
+                String dash = dashUrlFor(media);
+                if (dash != null) urls.add(dash);
+            }
             if (carouselMethod != null) {
                 List<?> kids = asList(carouselMethod.invoke(media));
                 if (kids != null) {
@@ -648,6 +1005,7 @@ public class ThreadsVideoSave {
                         if (kid == null || urls.size() >= MAX_VIDEOS) continue;
                         if (mediaClass == null || !mediaClass.isInstance(kid)) continue;
                         String best = pickBestRendition(asList(videoVersionsMethod.invoke(kid)));
+                        if (best == null) best = dashUrlFor(kid);
                         if (best != null && !urls.contains(best)) urls.add(best);
                     }
                 }
@@ -656,6 +1014,72 @@ public class ThreadsVideoSave {
             log("extractVideoUrls failed: " + t);
         }
         return urls;
+    }
+
+    // Dash manifest URL for one Media (v3.36): Media.A7v() in 457
+    // returns the "video_dash_manifest" String — the only playable
+    // source besides video_versions (offline dex: no video_url /
+    // playback_url field exists). Used only when video_versions is
+    // empty (e.g. a reposted node whose fragment requested the dash
+    // field but not the rendition list). Never throws.
+    static String dashUrlFor(Object media) {
+        try {
+            if (dashMethod == null || media == null) return null;
+            Object d = dashMethod.invoke(media);
+            if (!(d instanceof String)) return null;
+            return extractDashUrl((String) d);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    // Best <BaseURL> from a DASH manifest: the Representation with
+    // the largest bandwidth (else width, else first) whose BaseURL
+    // is http(s). Handles &amp; unescaping and BaseURL text with
+    // surrounding whitespace. Pure logic, JVM-testable.
+    static String extractDashUrl(String manifest) {
+        if (manifest == null || manifest.isEmpty()) return null;
+        String best = null;
+        long bestScore = -1;
+        Matcher reps = Pattern.compile(
+                "<Representation\\b([^>]*)>(.*?)</Representation>",
+                Pattern.DOTALL).matcher(manifest);
+        boolean anyRep = false;
+        while (reps.find()) {
+            anyRep = true;
+            String url = baseUrlIn(reps.group(2));
+            if (url == null) continue;
+            long score = attrLong(reps.group(1), "bandwidth");
+            if (score < 0) score = attrLong(reps.group(1), "width");
+            if (score >= bestScore) {
+                bestScore = score;
+                best = url;
+            }
+        }
+        if (!anyRep) return baseUrlIn(manifest);
+        return best;
+    }
+
+    private static String baseUrlIn(String xml) {
+        if (xml == null) return null;
+        Matcher m = Pattern.compile("<BaseURL>(.*?)</BaseURL>",
+                Pattern.DOTALL).matcher(xml);
+        while (m.find()) {
+            String u = m.group(1).trim().replace("&amp;", "&");
+            if (u.startsWith("http://") || u.startsWith("https://")) return u;
+        }
+        return null;
+    }
+
+    private static long attrLong(String attrs, String name) {
+        if (attrs == null) return -1;
+        Matcher m = Pattern.compile(name + "=\"([0-9]+)\"").matcher(attrs);
+        if (!m.find()) return -1;
+        try {
+            return Long.parseLong(m.group(1));
+        } catch (Throwable ignored) {
+            return -1;
+        }
     }
 
     // ---------- post-model bridge: reposted / quoted Media ----------
@@ -734,15 +1158,11 @@ public class ThreadsVideoSave {
                 postModelMethod = modelCand;
                 postMediaAccessors = accs;
                 postBridgeResolved = true;
-                log("post model bridge: info=" + cand.getName()
-                        + " model=" + modelCand.getName()
-                        + " mediaAccessors=" + methodNames(accs));
                 return new PostBridge(info, model, accs);
             }
         }
         if (!postBridgeScanLogged) {
             postBridgeScanLogged = true;
-            log("post model bridge: not found on this Media");
         }
         return null;
     }
@@ -871,16 +1291,25 @@ public class ThreadsVideoSave {
         } else {
             return out;
         }
+        // v3.36 correction (offline dex): the post model is
+        // XDTShareInfo — its three Media fields are
+        // [quoted_attachment_post, quoted_post, reposted_post]
+        // (X.1k9.Ea2 hashes 1614499173 / 1226924311 / -1962612851).
+        // There is NO own-media slot. With fields, roles are pure
+        // position: last = reposted, middle = quoted. The accessor
+        // fallback keeps own-detection (order unreliable there).
         int ownIdx = -1;
-        for (int i = 0; i < medias.size(); i++) {
-            Object v = medias.get(i);
-            if (v == null) continue;
-            if (sameMedia(v, saveMedia)) {
-                ownIdx = i;
-                break;
+        if (fields.size() != 3) {
+            for (int i = 0; i < medias.size(); i++) {
+                Object v = medias.get(i);
+                if (v == null) continue;
+                if (sameMedia(v, saveMedia)) {
+                    ownIdx = i;
+                    break;
+                }
             }
+            if (ownIdx < 0) ownIdx = 0; // order fallback: first is own
         }
-        if (ownIdx < 0) ownIdx = 0; // order fallback: first is own
         int repostedIdx = -1;
         int quotedIdx = -1;
         for (int i = medias.size() - 1; i >= 0; i--) {
@@ -893,33 +1322,145 @@ public class ThreadsVideoSave {
         return out;
     }
 
-    // Video URLs via the post-model bridge: the reposted Media first,
-    // then the quoted Media. Each is resolved with the same direct
-    // extraction (video_versions + carousel children). Logs which
-    // path fired. Package-visible so the JVM tests can drive it.
+    // One labelled post-model Media (v3.36): role + the field or
+    // accessor name it came from (diag only) + the Media (may be
+    // null). Package-visible for JVM tests.
+    static class LabelledMedia {
+        final String role;
+        final String source;
+        final Object media;
+        LabelledMedia(String role, String source, Object media) {
+            this.role = role;
+            this.source = source;
+            this.media = media;
+        }
+        String label() {
+            return source == null ? role : role + "(" + source + ")";
+        }
+    }
+
+    // ALL THREE share-info Medias with roles (v3.36), extraction
+    // order: reposted, quoted, quoted_attachment. Offline dex: the
+    // post model is XDTShareInfo; its Media fields in declaration
+    // order are [quoted_attachment_post, quoted_post,
+    // reposted_post] — there is NO own-media slot (the v3.34 "own"
+    // label was wrong, and that slot was never extracted). Roles
+    // are pure field position; accessor fallback labels by the
+    // same positions (best effort, diag only — all three are tried
+    // regardless). Empty list when no usable triple. Pure logic
+    // apart from reflection, JVM-testable.
+    static List<LabelledMedia> resolveAllPostMedias(PostBridge b, Object saveMedia) {
+        List<LabelledMedia> out = new ArrayList<LabelledMedia>();
+        if (b == null || b.postModel == null) return out;
+        List<Object> medias = new ArrayList<Object>();
+        List<String> sources = new ArrayList<String>();
+        List<Field> fields = findPostModelMediaFields(b.postModel);
+        if (fields.size() == 3) {
+            for (Field f : fields) {
+                Object v = null;
+                try {
+                    v = f.get(b.postModel);
+                } catch (Throwable ignored) {
+                }
+                medias.add(v);
+                sources.add(f.getName());
+            }
+        } else if (b.mediaAccessors != null && b.mediaAccessors.size() == 3) {
+            for (Method m : b.mediaAccessors) {
+                Object v = null;
+                try {
+                    v = m.invoke(b.postModel);
+                } catch (Throwable ignored) {
+                }
+                medias.add(v);
+                sources.add(m.getName());
+            }
+        } else {
+            return out;
+        }
+        // Field order [quoted_attachment, quoted, reposted]:
+        // extraction order is the reverse.
+        String[] roles = new String[]{"quoted_attachment", "quoted", "reposted"};
+        for (int i = medias.size() - 1; i >= 0; i--) {
+            out.add(new LabelledMedia(roles[i], sources.get(i), medias.get(i)));
+        }
+        return out;
+    }
+
+    // Video URLs via the post-model bridge (v3.36): ALL THREE
+    // share-info Medias (reposted -> quoted -> quoted_attachment)
+    // plus the post-info's linked_inline_media, each probed direct
+    // + carousel + dash + one-level nested. Dedup is by object
+    // IDENTITY only: a reposted Media sharing the save Media's id
+    // can still be a richer wrapper, so same-id candidates are
+    // probed too (v3.35 may have skipped exactly that). Logs which
+    // role fired. Package-visible for tests.
+    // linked_inline_media candidate (v3.36): the post-info object
+    // (text_post_app_info) carries exactly one no-arg Media
+    // accessor (457: ByV, hash -1332702428) and the app's row
+    // builder uses it as a media component source. Shape-based:
+    // exactly one such accessor or no candidate. Never throws.
+    // Package-visible for JVM tests.
+    static LabelledMedia resolveLinkedInlineMedia(PostBridge b) {
+        try {
+            if (b == null || b.postInfo == null || mediaClass == null) return null;
+            Method found = null;
+            for (Method m : b.postInfo.getClass().getMethods()) {
+                if (Modifier.isStatic(m.getModifiers())) continue;
+                if (m.isSynthetic()) continue;
+                if (m.getDeclaringClass() == Object.class) continue;
+                if (m.getParameterTypes().length != 0) continue;
+                if (m.getReturnType() != mediaClass) continue;
+                if (found != null) return null; // ambiguous
+                found = m;
+            }
+            if (found == null) return null;
+            found.setAccessible(true);
+            Object v = found.invoke(b.postInfo);
+            return new LabelledMedia("linked_inline", found.getName(), v);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     static List<String> extractPostModelVideoUrls(Object media) {
+        return extractPostModelVideoUrls(media, null);
+    }
+
+    static List<String> extractPostModelVideoUrls(Object media,
+            List<MediaProbe> probesOut) {
         List<String> urls = new ArrayList<String>();
         try {
             PostBridge b = resolvePostBridge(media);
             if (b == null) return urls;
-            Object[] rq = resolveRepostedQuoted(b, media);
-            Object reposted = rq[0];
-            Object quoted = rq[1];
-            if (reposted != null && reposted != media && !sameMedia(reposted, media)) {
-                for (String u : extractDirectVideoUrls(reposted)) {
-                    if (u != null && !urls.contains(u)) urls.add(u);
+            List<LabelledMedia> candidates = resolveAllPostMedias(b, media);
+            LabelledMedia linked = resolveLinkedInlineMedia(b);
+            if (linked != null) candidates.add(linked);
+            List<Object> seen = new ArrayList<Object>();
+            seen.add(media);
+            for (LabelledMedia lm : candidates) {
+                boolean dup = false;
+                if (lm.media != null) {
+                    for (Object s : seen) {
+                        if (s == lm.media) {
+                            dup = true;
+                            break;
+                        }
+                    }
                 }
-                if (!urls.isEmpty()) {
-                    log("save: video found via reposted media");
-                    return urls;
+                MediaProbe p;
+                if (lm.media == null || dup) {
+                    p = new MediaProbe(lm.label(), lm.media,
+                            lm.media != null && sameMedia(lm.media, media));
+                } else {
+                    seen.add(lm.media);
+                    p = probeMedia(lm.label(), lm.media, media, true);
                 }
-            }
-            if (quoted != null && quoted != media && !sameMedia(quoted, media)) {
-                for (String u : extractDirectVideoUrls(quoted)) {
-                    if (u != null && !urls.contains(u)) urls.add(u);
-                }
-                if (!urls.isEmpty()) {
-                    log("save: video found via quoted media");
+                if (probesOut != null) probesOut.add(p);
+                if (!p.urls.isEmpty()) {
+                    for (String u : p.urls) {
+                        if (u != null && !urls.contains(u)) urls.add(u);
+                    }
                     return urls;
                 }
             }
@@ -999,9 +1540,6 @@ public class ThreadsVideoSave {
                     videoVersionsMethod, carouselMethod);
             nestedListAccessors = findChildMediaListAccessors(mediaClass,
                     videoVersionsMethod, carouselMethod);
-            log("nested media accessors: single="
-                    + (nestedSingleAccessor == null ? null : nestedSingleAccessor.getName())
-                    + " lists=" + nestedListAccessors.size());
         } catch (Throwable t) {
             log("nested media accessors failed: " + t);
         }
@@ -1175,7 +1713,6 @@ public class ThreadsVideoSave {
                         // silent skip would look broken). The dedup
                         // key is NOT recorded, so repeat taps re-toast.
                         hideProgress();
-                        log("save skipped: no video in this post (shortcode=" + shortcode + ")");
                         toast("Zen：该帖子没有视频");
                         return;
                     }
@@ -1186,8 +1723,6 @@ public class ThreadsVideoSave {
                         // the first save is still running.
                         recordDedup(dedupKey, System.currentTimeMillis());
                     }
-                    log("save fired, shortcode=" + shortcode);
-                    log("save: " + urls.size() + " video(s), shortcode=" + shortcode);
                     Context ctx = appContext();
                     if (ctx == null) throw new Exception("no app context");
                     int done = 0;
@@ -1195,22 +1730,62 @@ public class ThreadsVideoSave {
                         String url = urls.get(i);
                         String label = "Zen：下载视频"
                                 + (urls.size() > 1 ? " " + (i + 1) + "/" + urls.size() : "");
+                        File tmp = null;
+                        File loudAudio = null;
+                        File loudVideo = null;
                         try {
-                            File tmp = new File(ctx.getCacheDir(),
+                            tmp = new File(ctx.getCacheDir(),
                                     "zen_threads_v" + i + "_" + System.currentTimeMillis() + ".mp4");
                             download(url, tmp, label);
                             if (!isMp4(tmp)) {
-                                tmp.delete();
                                 throw new Exception("not an mp4");
+                            }
+                            // Loudness lift on the audio track (same
+                            // recipe as Douyin/XHS/Threads-audio).
+                            // Never lose the save: a no-lift decision
+                            // or any failure keeps the original MP4.
+                            File toSave = tmp;
+                            double loudGain = -1;
+                            try {
+                                loudAudio = new File(ctx.getCacheDir(),
+                                        "zen_threads_v" + i + "_"
+                                                + System.currentTimeMillis() + "_loud.m4a");
+                                loudVideo = new File(ctx.getCacheDir(),
+                                        "zen_threads_v" + i + "_"
+                                                + System.currentTimeMillis() + "_loud.mp4");
+                                loudGain = enhanceAudio(ctx, tmp, loudAudio);
+                                if (loudGain > 0) {
+                                    updateProgress("Zen：合成视频…");
+                                    muxVideoWithAudio(tmp, loudAudio, loudVideo);
+                                    if (!isMp4(loudVideo)
+                                            || !hasTrack(loudVideo, "video/")
+                                            || !hasTrack(loudVideo, "audio/")) {
+                                        throw new Exception("loudness mux invalid");
+                                    }
+                                    toSave = loudVideo;
+                                    log("video loudness applied gain="
+                                            + String.format(Locale.US, "%.2f", loudGain));
+                                } else {
+                                    log("video loudness skipped gain="
+                                            + String.format(Locale.US, "%.2f",
+                                                    Math.abs(loudGain)));
+                                }
+                            } catch (Throwable t) {
+                                log("video loudness failed gain="
+                                        + String.format(Locale.US, "%.2f", loudGain)
+                                        + ": " + t);
+                                toSave = tmp;
                             }
                             String name = buildFilename(shortcode, url,
                                     urls.size() > 1 ? i + 1 : 0);
-                            saveToGallery(ctx, tmp, name);
-                            tmp.delete();
+                            saveToGallery(ctx, toSave, name);
                             done++;
-                            log("saved video " + (i + 1) + "/" + urls.size() + " -> " + name);
                         } catch (Throwable t) {
                             log("video " + (i + 1) + " failed: " + t);
+                        } finally {
+                            if (tmp != null) tmp.delete();
+                            if (loudAudio != null) loudAudio.delete();
+                            if (loudVideo != null) loudVideo.delete();
                         }
                     }
                     hideProgress();
@@ -1218,17 +1793,597 @@ public class ThreadsVideoSave {
                         toast("Zen：视频已保存到 Movies/Threads"
                                 + (done > 1 ? "（" + done + "个）" : ""));
                     } else {
-                        toast("Zen：视频保存失败，把Download里的ZenThreadsDiag.txt发我");
+                        toast("Zen：视频保存失败");
                     }
                 } catch (Throwable t) {
                     hideProgress();
                     log("save failed: " + t);
-                    toast("Zen：视频保存失败，把Download里的ZenThreadsDiag.txt发我");
+                    toast("Zen：视频保存失败");
                 } finally {
                     SAVING.set(false);
                 }
             }
         }, "zen-threads-video").start();
+    }
+
+    // ---------- audio save pipeline (v3.39) ----------
+
+    // Threads_<shortcode>_<ts>.m4a; timestamp-only without a
+    // shortcode. Carousel audios add _<n> before the timestamp.
+    // Pure logic, JVM-testable.
+    static String buildAudioFilename(String shortcode, int index) {
+        String ts = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+        String suffix = index > 0 ? "_" + index : "";
+        if (shortcode != null) return "Threads_" + shortcode + suffix + "_" + ts + ".m4a";
+        return "Threads_" + ts + suffix + ".m4a";
+    }
+
+    // Loudness gain decision (XHS recipe): lift toward RMS 0.30,
+    // gain capped at 10x; returns -1 when no lift is worthwhile
+    // (caller remuxes losslessly): gain < 1.2, or already-hot
+    // audio (peak >= 0.98) needing only a small lift (gain <= 2).
+    // Pure logic, JVM-testable.
+    static double audioGain(double peakN, double rmsN) {
+        if (rmsN <= 0 || peakN <= 0) return -1;
+        double gain = rawLoudnessGain(rmsN);
+        if (gain < 1.2) return -1;
+        if (peakN >= 0.98 && gain <= 2.0) return -1;
+        return gain;
+    }
+
+    // Uncapped-decision gain toward RMS 0.30 (cap 10x), before the
+    // skip rules. Used for logging skipped video loudness.
+    static double rawLoudnessGain(double rmsN) {
+        if (rmsN <= 0) return 0;
+        return Math.min(0.30 / rmsN, 10.0);
+    }
+
+    // Video-save loudness decision: identical recipe/skip rules to
+    // the audio save (gain < 1.2, or peak >= 0.98 with gain <= 2,
+    // keeps the original file untouched).
+    static double videoLoudnessGain(double peakN, double rmsN) {
+        return audioGain(peakN, rmsN);
+    }
+
+    private static void startAudioSave(final Object media, final String shortcode,
+                                       final String dedupKey) {
+        if (!SAVING.compareAndSet(false, true)) {
+            toast("Zen：上一个还在保存，等它完成再点");
+            return;
+        }
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    showProgress("Zen：正在定位音频…");
+                    resolveMediaAccessors();
+                    List<String> urls = extractVideoUrls(media);
+                    if (urls.isEmpty()) {
+                        hideProgress();
+                        toast("Zen：该帖子没有可保存的音频");
+                        return;
+                    }
+                    if (dedupKey != null) {
+                        recordAudioDedup(dedupKey, System.currentTimeMillis());
+                    }
+                    Context ctx = appContext();
+                    if (ctx == null) throw new Exception("no app context");
+                    int done = 0;
+                    for (int i = 0; i < urls.size(); i++) {
+                        String label = "Zen：下载音频"
+                                + (urls.size() > 1 ? " " + (i + 1) + "/" + urls.size() : "");
+                        File tmp = new File(ctx.getCacheDir(),
+                                "zen_threads_a" + i + "_" + System.currentTimeMillis() + ".mp4");
+                        File m4a = new File(ctx.getCacheDir(),
+                                "zen_threads_a" + i + "_" + System.currentTimeMillis() + "_audio.m4a");
+                        try {
+                            download(urls.get(i), tmp, label);
+                            if (!isMp4(tmp)) throw new Exception("not an mp4");
+                            if (!hasAudioTrack(tmp)) throw new Exception("no audio track");
+                            boolean enhanced = false;
+                            try {
+                                enhanced = enhanceAudio(ctx, tmp, m4a) > 0;
+                            } catch (Throwable t) {
+                                log("audio enhance failed, remux fallback: " + t);
+                            }
+                            if (!enhanced) extractAudioTrack(tmp, m4a);
+                            String name = buildAudioFilename(shortcode,
+                                    urls.size() > 1 ? i + 1 : 0);
+                            saveAudioToMusic(ctx, m4a, name);
+                            done++;
+                        } catch (Throwable t) {
+                            log("audio " + (i + 1) + " failed: " + t);
+                        } finally {
+                            tmp.delete();
+                            m4a.delete();
+                        }
+                    }
+                    hideProgress();
+                    if (done > 0) {
+                        toast("Zen：音频已保存到 Music/Threads"
+                                + (done > 1 ? "（" + done + "个）" : ""));
+                    } else {
+                        toast("Zen：音频保存失败");
+                    }
+                } catch (Throwable t) {
+                    hideProgress();
+                    log("audio save failed: " + t);
+                    toast("Zen：音频保存失败");
+                } finally {
+                    SAVING.set(false);
+                }
+            }
+        }, "zen-threads-audio").start();
+    }
+
+    private static boolean hasAudioTrack(File video) {
+        return hasTrack(video, "audio/");
+    }
+
+    private static boolean hasTrack(File file, String mimePrefix) {
+        MediaExtractor ex = new MediaExtractor();
+        try {
+            ex.setDataSource(file.getAbsolutePath());
+            for (int i = 0; i < ex.getTrackCount(); i++) {
+                String mime = ex.getTrackFormat(i).getString(MediaFormat.KEY_MIME);
+                if (mime != null && mime.startsWith(mimePrefix)) return true;
+            }
+            return false;
+        } catch (Throwable t) {
+            return false;
+        } finally {
+            ex.release();
+        }
+    }
+
+    // Muxes the ORIGINAL video track (copied sample-for-sample, no
+    // re-encode) with the loudness-enhanced audio track into a new
+    // MP4, interleaved by presentation time. The enhanced audio is
+    // offset by the original audio track's first sample time so
+    // A/V sync is preserved. Rotation hint is carried over when the
+    // source format exposes it. Throws on any problem; the caller
+    // then saves the downloaded original instead.
+    private static void muxVideoWithAudio(File original, File enhancedAudio,
+                                          File out) throws Exception {
+        long audioOffsetUs = firstSampleTimeUs(original, "audio/");
+        if (audioOffsetUs < 0) audioOffsetUs = 0;
+        MediaExtractor vEx = new MediaExtractor();
+        MediaExtractor aEx = new MediaExtractor();
+        MediaMuxer muxer = null;
+        boolean muxerStarted = false;
+        try {
+            vEx.setDataSource(original.getAbsolutePath());
+            aEx.setDataSource(enhancedAudio.getAbsolutePath());
+            int vTrack = -1;
+            int aTrack = -1;
+            MediaFormat vFmt = null;
+            MediaFormat aFmt = null;
+            for (int i = 0; i < vEx.getTrackCount(); i++) {
+                MediaFormat f = vEx.getTrackFormat(i);
+                String mime = f.getString(MediaFormat.KEY_MIME);
+                if (mime != null && mime.startsWith("video/")) {
+                    vTrack = i;
+                    vFmt = f;
+                    break;
+                }
+            }
+            for (int i = 0; i < aEx.getTrackCount(); i++) {
+                MediaFormat f = aEx.getTrackFormat(i);
+                String mime = f.getString(MediaFormat.KEY_MIME);
+                if (mime != null && mime.startsWith("audio/")) {
+                    aTrack = i;
+                    aFmt = f;
+                    break;
+                }
+            }
+            if (vTrack < 0) throw new Exception("no video track");
+            if (aTrack < 0) throw new Exception("no enhanced audio track");
+            vEx.selectTrack(vTrack);
+            aEx.selectTrack(aTrack);
+            muxer = new MediaMuxer(out.getAbsolutePath(),
+                    MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+            int rotation = rotationDegrees(vFmt);
+            if (rotation != 0) {
+                try {
+                    muxer.setOrientationHint(rotation);
+                } catch (Throwable ignored) {
+                }
+            }
+            int outV = muxer.addTrack(vFmt);
+            int outA = muxer.addTrack(aFmt);
+            muxer.start();
+            muxerStarted = true;
+            int bufSize = Math.max(maxInputSize(vFmt), maxInputSize(aFmt));
+            ByteBuffer buffer = ByteBuffer.allocate(bufSize);
+            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+            long written = 0;
+            while (true) {
+                long vTime = vEx.getSampleTime();
+                long aTime = aEx.getSampleTime();
+                if (vTime < 0 && aTime < 0) break;
+                boolean takeVideo = aTime < 0
+                        || (vTime >= 0 && vTime <= aTime + audioOffsetUs);
+                if (takeVideo) {
+                    int size = vEx.readSampleData(buffer, 0);
+                    if (size < 0) {
+                        // Extractor reported a time but no data;
+                        // advance defensively to avoid spinning.
+                        if (!vEx.advance()) break;
+                        continue;
+                    }
+                    info.offset = 0;
+                    info.size = size;
+                    info.presentationTimeUs = vTime;
+                    info.flags = vEx.getSampleFlags();
+                    muxer.writeSampleData(outV, buffer, info);
+                    written++;
+                    vEx.advance();
+                } else {
+                    int size = aEx.readSampleData(buffer, 0);
+                    if (size < 0) {
+                        if (!aEx.advance()) break;
+                        continue;
+                    }
+                    info.offset = 0;
+                    info.size = size;
+                    info.presentationTimeUs = aTime + audioOffsetUs;
+                    info.flags = aEx.getSampleFlags();
+                    muxer.writeSampleData(outA, buffer, info);
+                    written++;
+                    aEx.advance();
+                }
+            }
+            if (written == 0) throw new Exception("mux wrote no samples");
+            muxer.stop();
+            muxerStarted = false;
+        } finally {
+            if (muxer != null) {
+                if (muxerStarted) {
+                    try {
+                        muxer.stop();
+                    } catch (Throwable ignored) {
+                    }
+                }
+                try {
+                    muxer.release();
+                } catch (Throwable ignored) {
+                }
+            }
+            vEx.release();
+            aEx.release();
+        }
+        if (out.length() == 0) throw new Exception("mux output empty");
+    }
+
+    private static int maxInputSize(MediaFormat fmt) {
+        int size = 1024 * 1024;
+        try {
+            if (fmt != null && fmt.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
+                size = Math.max(size, fmt.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE));
+            }
+        } catch (Throwable ignored) {
+        }
+        return Math.min(size, 16 * 1024 * 1024);
+    }
+
+    private static int rotationDegrees(MediaFormat fmt) {
+        try {
+            if (fmt != null && fmt.containsKey("rotation-degrees")) {
+                int r = fmt.getInteger("rotation-degrees");
+                if (r == 90 || r == 180 || r == 270) return r;
+            }
+        } catch (Throwable ignored) {
+        }
+        return 0;
+    }
+
+    private static long firstSampleTimeUs(File file, String mimePrefix) {
+        MediaExtractor ex = new MediaExtractor();
+        try {
+            ex.setDataSource(file.getAbsolutePath());
+            for (int i = 0; i < ex.getTrackCount(); i++) {
+                String mime = ex.getTrackFormat(i).getString(MediaFormat.KEY_MIME);
+                if (mime != null && mime.startsWith(mimePrefix)) {
+                    ex.selectTrack(i);
+                    return ex.getSampleTime();
+                }
+            }
+            return -1;
+        } catch (Throwable t) {
+            return -1;
+        } finally {
+            ex.release();
+        }
+    }
+
+    // Lossless remux of the audio track into an .m4a (fallback when
+    // no loudness lift is needed or enhancement fails).
+    private static void extractAudioTrack(File video, File out) throws Exception {
+        MediaExtractor ex = new MediaExtractor();
+        ex.setDataSource(video.getAbsolutePath());
+        int audioTrack = -1;
+        MediaFormat fmt = null;
+        for (int i = 0; i < ex.getTrackCount(); i++) {
+            MediaFormat f = ex.getTrackFormat(i);
+            String mime = f.getString(MediaFormat.KEY_MIME);
+            if (mime != null && mime.startsWith("audio/")) {
+                audioTrack = i;
+                fmt = f;
+                break;
+            }
+        }
+        if (audioTrack < 0) {
+            ex.release();
+            throw new Exception("no audio track");
+        }
+        ex.selectTrack(audioTrack);
+        MediaMuxer muxer = new MediaMuxer(out.getAbsolutePath(),
+                MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+        int outTrack = muxer.addTrack(fmt);
+        muxer.start();
+        ByteBuffer buffer = ByteBuffer.allocate(1024 * 1024);
+        MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+        while (true) {
+            int size = ex.readSampleData(buffer, 0);
+            if (size < 0) break;
+            info.offset = 0;
+            info.size = size;
+            info.presentationTimeUs = ex.getSampleTime();
+            info.flags = ex.getSampleFlags();
+            muxer.writeSampleData(outTrack, buffer, info);
+            ex.advance();
+        }
+        muxer.stop();
+        muxer.release();
+        ex.release();
+    }
+
+    // Decodes the audio track to PCM, measures peak/RMS, and
+    // re-encodes to AAC-LC with a loudness lift (RMS target 0.30,
+    // gain cap 10x, tanh soft limiter above 0.90; 192k stereo /
+    // 128k mono — the Douyin/XHS recipe). Returns false when no
+    // lift is worthwhile; the caller then remuxes losslessly (audio
+    // save) or keeps the original MP4 (video save).
+    // Encode progress feeds the pill from 10% up.
+    // Returns the applied gain (> 0), or the negated raw gain when
+    // skipped (0 when there is no audio / silence), so callers can
+    // log the decision. Throws when encoding produced no output.
+    private static double enhanceAudio(Context ctx, File video, File out)
+            throws Exception {
+        MediaExtractor ex = new MediaExtractor();
+        ex.setDataSource(video.getAbsolutePath());
+        int track = -1;
+        MediaFormat srcFmt = null;
+        for (int i = 0; i < ex.getTrackCount(); i++) {
+            MediaFormat f = ex.getTrackFormat(i);
+            String mime = f.getString(MediaFormat.KEY_MIME);
+            if (mime != null && mime.startsWith("audio/")) {
+                track = i;
+                srcFmt = f;
+                break;
+            }
+        }
+        if (track < 0) {
+            ex.release();
+            return 0;
+        }
+        ex.selectTrack(track);
+        String mime = srcFmt.getString(MediaFormat.KEY_MIME);
+        MediaCodec decoder = MediaCodec.createDecoderByType(mime);
+        decoder.configure(srcFmt, null, null, 0);
+        decoder.start();
+
+        int sampleRate = srcFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)
+                ? srcFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) : 44100;
+        int channels = srcFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)
+                ? srcFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) : 2;
+
+        File pcmFile = new File(ctx.getCacheDir(),
+                "zen_threads_pcm_" + System.currentTimeMillis() + ".pcm");
+        FileOutputStream pcmOut = new FileOutputStream(pcmFile);
+        long peak = 0;
+        double sumSq = 0;
+        long totalSamples = 0;
+        MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+        boolean inDone = false, outDone = false;
+        byte[] chunk = new byte[262144];
+        while (!outDone) {
+            if (!inDone) {
+                int idx = decoder.dequeueInputBuffer(10000);
+                if (idx >= 0) {
+                    ByteBuffer ib = decoder.getInputBuffer(idx);
+                    int sz = ex.readSampleData(ib, 0);
+                    if (sz < 0) {
+                        decoder.queueInputBuffer(idx, 0, 0, 0,
+                                MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                        inDone = true;
+                    } else {
+                        decoder.queueInputBuffer(idx, 0, sz, ex.getSampleTime(), 0);
+                        ex.advance();
+                    }
+                }
+            }
+            int oidx = decoder.dequeueOutputBuffer(info, 10000);
+            if (oidx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                MediaFormat of = decoder.getOutputFormat();
+                if (of.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                    sampleRate = of.getInteger(MediaFormat.KEY_SAMPLE_RATE);
+                }
+                if (of.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                    channels = of.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+                }
+            } else if (oidx >= 0) {
+                ByteBuffer ob = decoder.getOutputBuffer(oidx);
+                if (info.size > 0 && ob != null) {
+                    ob.position(info.offset);
+                    ob.limit(info.offset + info.size);
+                    int n = info.size;
+                    while (n > 0) {
+                        int r = Math.min(n, chunk.length);
+                        ob.get(chunk, 0, r);
+                        pcmOut.write(chunk, 0, r);
+                        for (int i = 0; i + 1 < r; i += 2) {
+                            int s = (chunk[i] & 0xff) | (chunk[i + 1] << 8);
+                            int a = s < 0 ? -s : s;
+                            if (a > peak) peak = a;
+                            sumSq += (double) s * (double) s;
+                            totalSamples++;
+                        }
+                        n -= r;
+                    }
+                }
+                decoder.releaseOutputBuffer(oidx, false);
+                if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                    outDone = true;
+                }
+            }
+        }
+        decoder.stop();
+        decoder.release();
+        ex.release();
+        pcmOut.close();
+
+        if (totalSamples == 0 || peak == 0) {
+            pcmFile.delete();
+            return 0;
+        }
+        double peakN = peak / 32768.0;
+        double rmsN = Math.sqrt(sumSq / totalSamples) / 32768.0;
+        double gain = audioGain(peakN, rmsN);
+        if (gain < 0) {
+            pcmFile.delete();
+            return -rawLoudnessGain(rmsN);
+        }
+
+        MediaFormat outFmt = MediaFormat.createAudioFormat(
+                "audio/mp4a-latm", sampleRate, channels);
+        outFmt.setInteger(MediaFormat.KEY_BIT_RATE, channels >= 2 ? 192000 : 128000);
+        outFmt.setInteger(MediaFormat.KEY_AAC_PROFILE,
+                MediaCodecInfo.CodecProfileLevel.AACObjectLC);
+        outFmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 262144);
+        MediaCodec encoder = MediaCodec.createEncoderByType("audio/mp4a-latm");
+        encoder.configure(outFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+        MediaMuxer muxer = new MediaMuxer(out.getAbsolutePath(),
+                MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+        encoder.start();
+        FileInputStream fis = new FileInputStream(pcmFile);
+        boolean inDone2 = false, outDone2 = false, muxerStarted = false;
+        int outTrack = -1;
+        long framesQueued = 0;
+        long totalFrames = Math.max(1, totalSamples / Math.max(1, channels));
+        long encodeT0 = System.currentTimeMillis();
+        byte[] inChunk = new byte[16384];
+        while (!outDone2) {
+            if (!inDone2) {
+                int idx = encoder.dequeueInputBuffer(10000);
+                if (idx >= 0) {
+                    ByteBuffer ib = encoder.getInputBuffer(idx);
+                    int want = Math.min(inChunk.length, ib.remaining());
+                    int rd = fis.read(inChunk, 0, want);
+                    if (rd < 0) {
+                        encoder.queueInputBuffer(idx, 0, 0, 0,
+                                MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                        inDone2 = true;
+                    } else {
+                        for (int i = 0; i + 1 < rd; i += 2) {
+                            int s = (inChunk[i] & 0xff) | (inChunk[i + 1] << 8);
+                            double v = (s / 32768.0) * gain;
+                            double a = Math.abs(v);
+                            if (a > 0.90) {
+                                v = Math.signum(v)
+                                        * (0.90 + 0.10 * Math.tanh((a - 0.90) / 0.10));
+                            }
+                            int o = (int) (v * 32767);
+                            if (o > 32767) o = 32767;
+                            if (o < -32768) o = -32768;
+                            inChunk[i] = (byte) (o & 0xff);
+                            inChunk[i + 1] = (byte) ((o >> 8) & 0xff);
+                        }
+                        ib.clear();
+                        ib.put(inChunk, 0, rd);
+                        long pts = framesQueued * 1000000L / sampleRate;
+                        encoder.queueInputBuffer(idx, 0, rd, pts, 0);
+                        framesQueued += (rd / 2) / Math.max(1, channels);
+                        int pct = (int) (framesQueued * 100 / totalFrames);
+                        if (pct >= 10) {
+                            double sec = Math.max(0.2,
+                                    (System.currentTimeMillis() - encodeT0) / 1000.0);
+                            long eta = pct > 0
+                                    ? Math.round(sec * (100 - pct) / pct) : 0;
+                            updateProgress("Zen：处理音频 " + pct
+                                    + "% · 还剩约" + Math.max(1, eta) + "秒");
+                        }
+                    }
+                }
+            }
+            int oidx = encoder.dequeueOutputBuffer(info, 10000);
+            if (oidx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                outTrack = muxer.addTrack(encoder.getOutputFormat());
+                muxer.start();
+                muxerStarted = true;
+            } else if (oidx >= 0) {
+                ByteBuffer ob = encoder.getOutputBuffer(oidx);
+                if (info.size > 0 && muxerStarted && ob != null) {
+                    ob.position(info.offset);
+                    ob.limit(info.offset + info.size);
+                    muxer.writeSampleData(outTrack, ob, info);
+                }
+                encoder.releaseOutputBuffer(oidx, false);
+                if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                    outDone2 = true;
+                }
+            }
+        }
+        fis.close();
+        encoder.stop();
+        encoder.release();
+        if (muxerStarted) muxer.stop();
+        muxer.release();
+        pcmFile.delete();
+        if (!muxerStarted || out.length() == 0) {
+            throw new Exception("audio encode produced no output");
+        }
+        return gain;
+    }
+
+    // MediaStore Audio collection, Music/Threads; _2 retry on
+    // insert-null (same ROM quirk as XHS/video).
+    private static void saveAudioToMusic(Context ctx, File file, String name)
+            throws Exception {
+        if (Build.VERSION.SDK_INT >= 29) {
+            ContentValues cv = new ContentValues();
+            cv.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+            cv.put(MediaStore.MediaColumns.MIME_TYPE, "audio/mp4");
+            cv.put(MediaStore.MediaColumns.RELATIVE_PATH, REL_DIR_AUDIO);
+            ContentResolver cr = ctx.getContentResolver();
+            Uri item = cr.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, cv);
+            if (item == null) {
+                String name2 = name.replaceFirst("(\\.[^.]+)$", "_2$1");
+                cv.put(MediaStore.MediaColumns.DISPLAY_NAME, name2);
+                item = cr.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, cv);
+            }
+            if (item == null) throw new Exception("MediaStore insert failed");
+            OutputStream os = cr.openOutputStream(item);
+            if (os == null) throw new Exception("MediaStore open failed");
+            FileInputStream fis = new FileInputStream(file);
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = fis.read(buf)) > 0) os.write(buf, 0, n);
+            fis.close();
+            os.close();
+        } else {
+            File dir = new File(Environment.getExternalStoragePublicDirectory(
+                    Environment.DIRECTORY_MUSIC), "Threads");
+            if (!dir.exists()) dir.mkdirs();
+            File dst = new File(dir, name);
+            FileInputStream fis = new FileInputStream(file);
+            FileOutputStream fos = new FileOutputStream(dst);
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = fis.read(buf)) > 0) fos.write(buf, 0, n);
+            fis.close();
+            fos.close();
+        }
     }
 
     // Same verified-download pattern as XHS: HTTP 200, Content-Length,
@@ -1305,7 +2460,6 @@ public class ThreadsVideoSave {
                 String name2 = name.replaceFirst("(\\.[^.]+)$", "_2$1");
                 cv.put(MediaStore.MediaColumns.DISPLAY_NAME, name2);
                 item = cr.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, cv);
-                log("insert retry as " + name2 + " -> " + item);
             }
             if (item == null) throw new Exception("MediaStore insert failed");
             OutputStream os = cr.openOutputStream(item);
@@ -1459,72 +2613,61 @@ public class ThreadsVideoSave {
     // (guaranteed non-null, no reflection, no hidden-API risk).
     // Second: the last resumed Activity (an Activity IS a Context).
     // Then the two Xposed-helper routes (same as MainHook/ThreadsHook).
-    // The winning source is logged once to the diag.
     private static Context appContext() {
-        Context c = null;
-        String src = null;
         try {
-            c = ThreadsHook.capturedAppContext();
-            if (c != null) src = "Application.onCreate";
+            Context c = ThreadsHook.capturedAppContext();
+            if (c != null) return c;
         } catch (Throwable ignored) {
         }
-        if (c == null) {
-            try {
-                Activity a = lastActivity;
-                if (a != null) {
-                    c = a.getApplicationContext();
-                    if (c != null) src = "lastActivity";
-                }
-            } catch (Throwable ignored) {
+        try {
+            Activity a = lastActivity;
+            if (a != null) {
+                Context c = a.getApplicationContext();
+                if (c != null) return c;
             }
+        } catch (Throwable ignored) {
         }
-        if (c == null) {
-            try {
-                android.app.Application app =
-                        de.robv.android.xposed.AndroidAppHelper.currentApplication();
-                if (app != null) {
-                    c = app;
-                    src = "AndroidAppHelper";
-                }
-            } catch (Throwable ignored) {
-            }
+        try {
+            android.app.Application app =
+                    de.robv.android.xposed.AndroidAppHelper.currentApplication();
+            if (app != null) return app;
+        } catch (Throwable ignored) {
         }
-        if (c == null) {
-            try {
-                Class<?> at = Class.forName("android.app.ActivityThread");
-                Object app = XposedHelpers.callStaticMethod(at, "currentApplication");
-                if (app instanceof Context) {
-                    c = (Context) app;
-                    src = "ActivityThread";
-                }
-            } catch (Throwable ignored) {
-            }
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread");
+            Object app = XposedHelpers.callStaticMethod(at, "currentApplication");
+            if (app instanceof Context) return (Context) app;
+        } catch (Throwable ignored) {
         }
-        if (c != null && contextSourceLogged.compareAndSet(false, true)) {
-            log("app context via " + src);
-        }
-        return c;
+        return null;
     }
 
+    // v3.41: diagnostic file restored from v3.39 (dual write:
+    // Download + app external files dir). Never throws.
     static void log(String line) {
-        XposedBridge.log(TAG + line);
-        String stamped = new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date())
-                + " [formal] " + line + "\n";
+        String file = "ZenThreadsDiag.txt";
         try {
-            File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-            FileWriter w = new FileWriter(new File(dir, DIAG_FILE), true);
+            XposedBridge.log(TAG + line);
+        } catch (Throwable ignored) {
+        }
+        String stamped = new SimpleDateFormat("HH:mm:ss", Locale.US)
+                .format(new Date()) + " [formal] " + line + "\n";
+        try {
+            File dir = Environment.getExternalStoragePublicDirectory(
+                    Environment.DIRECTORY_DOWNLOADS);
+            FileWriter w = new FileWriter(new File(dir, file), true);
             w.write(stamped);
             w.close();
         } catch (Throwable ignored) {
         }
         try {
-            Context c = lastActivity;
-            if (c != null) {
-                File d2 = c.getExternalFilesDir(null);
-                if (d2 != null) {
-                    FileWriter w2 = new FileWriter(new File(d2, DIAG_FILE), true);
-                    w2.write(stamped);
-                    w2.close();
+            Activity act = lastActivity;
+            if (act != null) {
+                File dir = act.getExternalFilesDir(null);
+                if (dir != null) {
+                    FileWriter w = new FileWriter(new File(dir, file), true);
+                    w.write(stamped);
+                    w.close();
                 }
             }
         } catch (Throwable ignored) {

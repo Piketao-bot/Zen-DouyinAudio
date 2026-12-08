@@ -104,6 +104,18 @@ public final class ThreadsDexScan {
         }
     }
 
+    // One merged-lambda invoke()Object candidate for the v3.39
+    // restrict discovery: its check-cast target descriptors and the
+    // declaring-class descriptors of its invoke targets.
+    public static final class RestrictLambdaCandidate {
+        public final String className;
+        public final Set<String> castDescs = new HashSet<String>();
+        public final List<String> invokeClassDescs = new ArrayList<String>();
+        RestrictLambdaCandidate(String c) {
+            className = c;
+        }
+    }
+
     public static final class Result {
         // Feed item union class (e.g. X.5eZ in 457) or null.
         public String feedItemClass;
@@ -121,6 +133,11 @@ public final class ThreadsDexScan {
         // "carousel_media" (child media list). Or null when not found.
         public String mediaVideoVersionsMethod;
         public String mediaCarouselMethod;
+        // v3.36: Media dash accessor (457: A7v): no-arg String method
+        // on Media whose code references "video_dash_manifest".
+        // Null when not found or ambiguous (more than one match).
+        public String mediaDashMethod;
+        public boolean mediaDashAmbiguous;
         // Save hook discovery (v3.33): the post ... menu's Save item
         // funnels into SaveRepository; the toggle entry (void, 8
         // params, Media at index 1, boolean last) and the save
@@ -143,6 +160,32 @@ public final class ThreadsDexScan {
         // candidate — the sampler then does not install (fail-safe).
         public MethodRef rowMapper;
         public int rowMapperUnitArg = -1;
+        // v3.36 sponsored check: class containing the method whose
+        // code references "BarcelonaFeedSponsoredModelIdentifier"
+        // (457: X.04Z, exactly one such method in the whole dex).
+        // Null when not found or ambiguous. ThreadsHook then finds
+        // the class's single static (feedItemClass)->boolean method
+        // (457: A01, the app's own sponsored判定) for the classifier.
+        public String sponsoredCheckClass;
+        public boolean sponsoredCheckAmbiguous;
+        // v3.37 cold-start row filter: helpers the mapToFeedRows
+        // combine lambda itself calls to classify a row item as
+        // ad/post (457: X.4DA.A00(wrapper)->Media, then
+        // X.05D.A00(Media-as-Pando-tree)->wrapper and
+        // X.05F.A00(wrapper)->boolean, whose code reads the
+        // is_sponsored field hash 1898781796). Discovered by shape
+        // from the lambda's invoke targets and validated exactly-one
+        // in validateRowMapper(); all three null unless the whole
+        // chain is unambiguous (fail-open: no row filtering).
+        public MethodRef rowMediaExtractor;
+        public MethodRef rowSponsoredWrap;
+        public MethodRef rowSponsoredCheck;
+        public final List<MethodRef> rowMediaExtractorCandidates =
+                new ArrayList<MethodRef>();
+        public final List<MethodRef> rowSponsoredWrapCandidates =
+                new ArrayList<MethodRef>();
+        public final List<MethodRef> rowSponsoredCheckCandidates =
+                new ArrayList<MethodRef>();
         // Intermediate discovery state (pass 2): row-mapper
         // candidates with their enum-arg index, per-class counts of
         // List-returning methods, and per-method static flags, for
@@ -157,6 +200,38 @@ public final class ThreadsDexScan {
         public final java.util.Map<String, Boolean> methodStaticFlags =
                 new java.util.HashMap<String, Boolean>();
         public final Set<String> enumDescs = new HashSet<String>();
+        // v3.39 post-menu restrict replacement (save audio instead).
+        // Offline 457 evidence: the ... menu's restrict item is a
+        // merged-lambda click handler (X.Oyv.invoke, $t=10) capturing
+        // the PostActionMenuViewModel (X.9YX — the only class with
+        // both SaveRepository and IntegrityDelegate fields), a
+        // Context, an analytics module and the restrict state
+        // (X.DKg, single boolean field, implements the menu-state
+        // interface X.Qgr). It calls the restrict helper X.Dxj
+        // (A01 unrestrict / A02 restrict; A03 references
+        // "restrict_action/unrestrict/") directly — profile/comment/
+        // DM restrict flows use other handlers and never capture
+        // the view model. Discovery is shape-based and validated
+        // exactly-one in validateRestrict(); all null unless the
+        // whole chain is unambiguous (fail-safe: no hook).
+        public String restrictLambdaClass;
+        public String restrictVmClass;
+        public String restrictStateClass;
+        public String restrictHelperClass;
+        public String restrictDismissMethod;
+        // Intermediate candidates (pass 2) for validateRestrict().
+        public final List<String> restrictVmCandidates =
+                new ArrayList<String>();
+        public final List<String> restrictHelperCandidates =
+                new ArrayList<String>();
+        public final List<RestrictLambdaCandidate> restrictLambdaCandidates =
+                new ArrayList<RestrictLambdaCandidate>();
+        public final List<String> restrictDismissCandidates =
+                new ArrayList<String>();
+        // Classes with exactly one field, of boolean type (menu
+        // state holders), descriptor -> interface descriptors.
+        public final java.util.Map<String, List<String>> singleBooleanFieldClasses =
+                new java.util.HashMap<String, List<String>>();
         // Legacy v3.28 rules (fallback for older versions).
         public final List<MethodRef> legacyBoundary = new ArrayList<MethodRef>();
         public final List<MethodRef> legacyPermalink = new ArrayList<MethodRef>();
@@ -179,6 +254,15 @@ public final class ThreadsDexScan {
     private static final String VIDEO_VERSIONS_MARKER = "video_versions";
     private static final String CAROUSEL_MARKER = "carousel_media";
     private static final String LOGGING_TOKEN_MARKER = "logging_info_token";
+    private static final String DASH_MARKER = "video_dash_manifest";
+    private static final String SPONSORED_MARKER =
+            "BarcelonaFeedSponsoredModelIdentifier";
+    private static final String SAVE_REPO_DESC =
+            "Lcom/instagram/barcelona/save/data/SaveRepository;";
+    private static final String INTEGRITY_DESC =
+            "Lcom/instagram/barcelona/integrity/IntegrityDelegate;";
+    private static final String UNRESTRICT_MARKER =
+            "restrict_action/unrestrict/";
     private static final int MAX_DEX_FILES = 64;
     private static final int ACC_STATIC = 0x0008;
     private static final int ACC_INTERFACE = 0x0200;
@@ -211,6 +295,11 @@ public final class ThreadsDexScan {
             validateRowMapper(r);
         } catch (Throwable t) {
             if (r.error == null) r.error = "rowMapper: " + t;
+        }
+        try {
+            validateRestrict(r);
+        } catch (Throwable t) {
+            if (r.error == null) r.error = "restrict: " + t;
         }
         return r;
     }
@@ -377,6 +466,9 @@ public final class ThreadsDexScan {
         int videoVersionsIdx = -1;
         int carouselIdx = -1;
         int loggingTokenIdx = -1;
+        int dashIdx = -1;
+        int sponsoredMarkerIdx = -1;
+        int unrestrictIdx = -1;
         for (int i = 0; i < t.strings.length; i++) {
             if (MARKER.equals(t.strings[i])) {
                 sponsoredIdx = i;
@@ -390,6 +482,15 @@ public final class ThreadsDexScan {
             if (LOGGING_TOKEN_MARKER.equals(t.strings[i])) {
                 loggingTokenIdx = i;
             }
+            if (DASH_MARKER.equals(t.strings[i])) {
+                dashIdx = i;
+            }
+            if (t.strings[i] != null && t.strings[i].contains(SPONSORED_MARKER)) {
+                sponsoredMarkerIdx = i;
+            }
+            if (UNRESTRICT_MARKER.equals(t.strings[i])) {
+                unrestrictIdx = i;
+            }
         }
         for (int ci = 0; ci < t.classDefsSize; ci++) {
             int cOff = t.classDefsOff + ci * 32;
@@ -402,6 +503,45 @@ public final class ThreadsDexScan {
             String classDesc = t.types[classIdx];
             String className = descriptorToClass(classDesc);
             ClassData cd = parseClassData(b, classDataOff, t);
+            // v3.39 restrict discovery, per-class shapes (see Result):
+            // view-model candidate (SaveRepository + IntegrityDelegate
+            // fields), single-boolean-field state holders, and the
+            // merged-lambda shape (int discriminator + >= 2 Object
+            // capture fields) for invoke()Object candidates below.
+            boolean hasSaveRepoField = false;
+            boolean hasIntegrityField = false;
+            boolean hasIntField = false;
+            int objectFields = 0;
+            for (FieldRec f : cd.fields) {
+                if (f.fieldIdx < 0 || f.fieldIdx >= t.fieldTypes.length) continue;
+                String ft = t.fieldTypes[f.fieldIdx];
+                if (SAVE_REPO_DESC.equals(ft)) hasSaveRepoField = true;
+                else if (INTEGRITY_DESC.equals(ft)) hasIntegrityField = true;
+                else if ("I".equals(ft)) hasIntField = true;
+                else if (OBJECT_TYPE.equals(ft)) objectFields++;
+            }
+            boolean isVmCandidate = hasSaveRepoField && hasIntegrityField;
+            if (isVmCandidate
+                    && !r.restrictVmCandidates.contains(className)) {
+                r.restrictVmCandidates.add(className);
+            }
+            if (cd.fields.size() == 1) {
+                FieldRec f0 = cd.fields.get(0);
+                if (f0.fieldIdx >= 0 && f0.fieldIdx < t.fieldTypes.length
+                        && "Z".equals(t.fieldTypes[f0.fieldIdx])) {
+                    List<String> ifaces = new ArrayList<String>();
+                    int ifOff = u32(b, cOff + 12);
+                    if (ifOff != 0 && ifOff + 4 <= b.length) {
+                        int n = u32(b, ifOff);
+                        for (int j = 0; j < n && ifOff + 6 + j * 2 <= b.length; j++) {
+                            int ti = u16(b, ifOff + 4 + j * 2);
+                            if (ti < t.types.length) ifaces.add(t.types[ti]);
+                        }
+                    }
+                    r.singleBooleanFieldClasses.put(classDesc, ifaces);
+                }
+            }
+            boolean mergedLambdaShape = hasIntField && objectFields >= 2;
             for (MethodRec m : cd.methods) {
                 if (m.methodIdx < 0 || m.methodIdx >= t.methodNames.length) continue;
                 r.methods++;
@@ -469,6 +609,19 @@ public final class ThreadsDexScan {
                         && codeReferencesString(b, m.codeOff, loggingTokenIdx)) {
                     if (r.mediaIdMethod == null) r.mediaIdMethod = name;
                 }
+                // Dash manifest accessor (v3.36): same shape, marker
+                // "video_dash_manifest" (457: A7v, the only match).
+                // Ambiguity (a second distinct name) disables it.
+                if (MEDIA_CLASS.equals(className) && params.length == 0
+                        && "Ljava/lang/String;".equals(ret) && dashIdx >= 0
+                        && codeReferencesString(b, m.codeOff, dashIdx)) {
+                    if (r.mediaDashMethod == null && !r.mediaDashAmbiguous) {
+                        r.mediaDashMethod = name;
+                    } else if (!name.equals(r.mediaDashMethod)) {
+                        r.mediaDashMethod = null;
+                        r.mediaDashAmbiguous = true;
+                    }
+                }
                 if (!isStatic && "V".equals(ret) && params.length == 8
                         && MEDIA_DESC.equals(params[1]) && "Z".equals(params[7])
                         && "Ljava/lang/String;".equals(params[4])
@@ -488,6 +641,42 @@ public final class ThreadsDexScan {
                         && params[4].startsWith("L") && params[9].startsWith("L")) {
                     r.saveOpCandidates.add(new MethodRef(className, name,
                             params, ret, new ArrayList<Integer>(), null));
+                }
+                // Sponsored-check class (v3.36): the class whose
+                // method references the sponsored identifier string.
+                if (sponsoredMarkerIdx >= 0
+                        && codeReferencesString(b, m.codeOff, sponsoredMarkerIdx)) {
+                    if (r.sponsoredCheckClass == null
+                            && !r.sponsoredCheckAmbiguous) {
+                        r.sponsoredCheckClass = className;
+                    } else if (!className.equals(r.sponsoredCheckClass)) {
+                        r.sponsoredCheckClass = null;
+                        r.sponsoredCheckAmbiguous = true;
+                    }
+                }
+                // Restrict helper (v3.39): the class whose method
+                // references "restrict_action/unrestrict/" (457:
+                // X.Dxj.A03, the only such method in the dex).
+                if (unrestrictIdx >= 0
+                        && codeReferencesString(b, m.codeOff, unrestrictIdx)
+                        && !r.restrictHelperCandidates.contains(className)) {
+                    r.restrictHelperCandidates.add(className);
+                }
+                // Restrict lambda candidate (v3.39): merged-lambda
+                // invoke()Object — record check-cast targets and
+                // invoke declaring classes for validateRestrict().
+                if (mergedLambdaShape && "invoke".equals(name)
+                        && params.length == 0 && OBJECT_TYPE.equals(ret)) {
+                    collectRestrictLambdaCandidate(b, m.codeOff, t,
+                            className, r);
+                }
+                // Menu dismiss (v3.39): the view-model method that
+                // invokes the SaveRepository toggle (the Save click
+                // handler) also invokes the sheet-dismiss method on
+                // itself (457: A1v -> A1u, its only own-class
+                // ()->void invoke). Collect those names.
+                if (isVmCandidate) {
+                    collectDismissCandidates(b, m.codeOff, t, classDesc, r);
                 }
                 // Permalink A06: static (PermalinkAdsUseCase, List) ->
                 // void whose code references a "threads_permalink_" string.
@@ -549,6 +738,22 @@ public final class ThreadsDexScan {
             if (tProto < 0 || tProto >= t.protoParams.length) continue;
             String[] tParams = t.protoParams[tProto];
             String tRet = t.protoReturn[tProto];
+            // v3.37: also collect the lambda's ad/post helpers by
+            // shape (validated later against the chosen row mapper):
+            // extractor (wrapper)->Media; wrap (tree)->model;
+            // check (model)->boolean. No obfuscated name is used.
+            if (tParams.length == 1 && tParams[0].startsWith("L")) {
+                MethodRef cand = new MethodRef(descriptorToClass(tClass),
+                        tName, tParams, tRet,
+                        new ArrayList<Integer>(), null);
+                if (MEDIA_DESC.equals(tRet)) {
+                    addUnique(r.rowMediaExtractorCandidates, cand);
+                } else if ("Z".equals(tRet)) {
+                    addUnique(r.rowSponsoredCheckCandidates, cand);
+                } else if (tRet.startsWith("L")) {
+                    addUnique(r.rowSponsoredWrapCandidates, cand);
+                }
+            }
             if (!LIST_TYPE.equals(tRet) || tParams.length < 10) continue;
             if (!tParams[0].startsWith("L")) continue;
             int unitArg = -1;
@@ -573,6 +778,13 @@ public final class ThreadsDexScan {
                 r.rowMapperCandidateUnitArgs.add(Integer.valueOf(unitArg));
             }
         }
+    }
+
+    private static void addUnique(List<MethodRef> list, MethodRef cand) {
+        for (MethodRef e : list) {
+            if (e.toString().equals(cand.toString())) return;
+        }
+        list.add(cand);
     }
 
     // Pick the row mapper from the combine-lambda candidates.
@@ -601,6 +813,206 @@ public final class ThreadsDexScan {
         }
         r.rowMapper = chosen;
         r.rowMapperUnitArg = chosenUnitArg;
+        validateRowSponsoredChain(r);
+    }
+
+    // v3.37: validate the lambda's ad/post helper chain against the
+    // chosen row mapper. Extractor: exactly one candidate whose sole
+    // parameter is the row mapper's arg0 (wrapper) type and which
+    // returns Media. Wrap/check: exactly one pair where the wrap's
+    // return type is the check's sole parameter type (457:
+    // X.05D.A00(LX/5xZ;)->LX/05E; + X.05F.A00(LX/05E;)->boolean; the
+    // other single-param object-returning lambda target,
+    // X.4mE.A00(Media)->LX/4mI;, has no matching boolean check).
+    // Anything ambiguous leaves all three null (fail-open). Static
+    // flags and Media assignability are re-checked at install time
+    // in ThreadsHook via reflection.
+    // Platform targets of the lambda (List.contains, String.equals,
+    // Function1.invoke, ...) match the helper shapes but are never
+    // the app's ad/post chain.
+    private static boolean isPlatformClass(String className) {
+        return className.startsWith("java.")
+                || className.startsWith("javax.")
+                || className.startsWith("kotlin.")
+                || className.startsWith("android.");
+    }
+
+    private static void validateRowSponsoredChain(Result r) {
+        r.rowMediaExtractor = null;
+        r.rowSponsoredWrap = null;
+        r.rowSponsoredCheck = null;
+        if (r.rowMapper == null || r.rowMapper.paramDescs.length == 0) {
+            return;
+        }
+        String wrapperDesc = r.rowMapper.paramDescs[0];
+        MethodRef extractor = null;
+        for (MethodRef c : r.rowMediaExtractorCandidates) {
+            if (isPlatformClass(c.className)) continue;
+            if (c.paramDescs.length != 1
+                    || !wrapperDesc.equals(c.paramDescs[0])) continue;
+            if (extractor != null) return;
+            extractor = c;
+        }
+        if (extractor == null) return;
+        MethodRef wrap = null;
+        MethodRef check = null;
+        for (MethodRef w : r.rowSponsoredWrapCandidates) {
+            if (isPlatformClass(w.className)) continue;
+            // The wrap consumes the Media's Pando-tree interface, not
+            // Media itself (that shape is the analytics helper).
+            if (MEDIA_DESC.equals(w.paramDescs[0])) continue;
+            for (MethodRef c : r.rowSponsoredCheckCandidates) {
+                if (isPlatformClass(c.className)) continue;
+                if (!w.returnDesc.equals(c.paramDescs[0])) continue;
+                if (wrap != null) return;
+                wrap = w;
+                check = c;
+            }
+        }
+        if (wrap == null) return;
+        r.rowMediaExtractor = extractor;
+        r.rowSponsoredWrap = wrap;
+        r.rowSponsoredCheck = check;
+    }
+
+    // ---- v3.39 restrict discovery ----
+
+    // Width-walk one code item collecting check-cast target
+    // descriptors (op 0x1f) and invoke target method indices.
+    // Returns invoke indices; casts go into castsOut when non-null.
+    private static List<Integer> codeCastsAndInvokes(byte[] b, int codeOff,
+                                                     DexTables t,
+                                                     Set<String> castsOut) {
+        List<Integer> invokes = new ArrayList<Integer>();
+        try {
+            int insnsSize = u32(b, codeOff + 12);
+            int insnsOff = codeOff + 16;
+            if (insnsSize <= 0 || insnsSize > 1000000) return invokes;
+            if (insnsOff + insnsSize * 2 > b.length) return invokes;
+            int i = 0;
+            while (i < insnsSize) {
+                int unit = u16(b, insnsOff + i * 2);
+                int op = unit & 0xff;
+                int w = insnWidth(op);
+                if (w <= 0) w = 1;
+                if (i + 1 < insnsSize) {
+                    int ref = u16(b, insnsOff + (i + 1) * 2);
+                    if ((op >= 0x6e && op <= 0x72)
+                            || (op >= 0x74 && op <= 0x78) || op == 0xfa) {
+                        if (ref < t.methodNames.length) {
+                            invokes.add(Integer.valueOf(ref));
+                        }
+                    } else if (op == 0x1f && castsOut != null
+                            && ref < t.types.length) {
+                        castsOut.add(t.types[ref]);
+                    }
+                }
+                i += w;
+            }
+        } catch (Throwable ignored) {
+        }
+        return invokes;
+    }
+
+    private static void collectRestrictLambdaCandidate(byte[] b, int codeOff,
+                                                       DexTables t,
+                                                       String className,
+                                                       Result r) {
+        RestrictLambdaCandidate cand = new RestrictLambdaCandidate(className);
+        for (int tidx : codeCastsAndInvokes(b, codeOff, t, cand.castDescs)) {
+            cand.invokeClassDescs.add(t.methodClasses[tidx]);
+        }
+        r.restrictLambdaCandidates.add(cand);
+    }
+
+    // If this view-model method invokes the SaveRepository toggle
+    // shape (void, 8 params, Media at 1, boolean last, 3 Strings —
+    // the v3.33 save shape), record its own-class ()->void invoke
+    // names as dismiss candidates.
+    private static void collectDismissCandidates(byte[] b, int codeOff,
+                                                 DexTables t,
+                                                 String vmDesc, Result r) {
+        List<Integer> invokes = codeCastsAndInvokes(b, codeOff, t, null);
+        boolean callsSaveToggle = false;
+        for (int tidx : invokes) {
+            if (!SAVE_REPO_DESC.equals(t.methodClasses[tidx])) continue;
+            int pi = t.methodProtos[tidx];
+            if (pi < 0 || pi >= t.protoParams.length) continue;
+            String[] p = t.protoParams[pi];
+            if ("V".equals(t.protoReturn[pi]) && p.length == 8
+                    && MEDIA_DESC.equals(p[1]) && "Z".equals(p[7])
+                    && "Ljava/lang/String;".equals(p[4])
+                    && "Ljava/lang/String;".equals(p[5])
+                    && "Ljava/lang/String;".equals(p[6])) {
+                callsSaveToggle = true;
+                break;
+            }
+        }
+        if (!callsSaveToggle) return;
+        for (int tidx : invokes) {
+            if (!vmDesc.equals(t.methodClasses[tidx])) continue;
+            int pi = t.methodProtos[tidx];
+            if (pi < 0 || pi >= t.protoParams.length) continue;
+            if (t.protoParams[pi].length == 0
+                    && "V".equals(t.protoReturn[pi])
+                    && !r.restrictDismissCandidates.contains(t.methodNames[tidx])) {
+                r.restrictDismissCandidates.add(t.methodNames[tidx]);
+            }
+        }
+    }
+
+    // Exactly-one validation for the v3.39 restrict chain (see
+    // Result). Any ambiguity leaves everything null (fail-safe).
+    private static void validateRestrict(Result r) {
+        r.restrictLambdaClass = null;
+        r.restrictVmClass = null;
+        r.restrictStateClass = null;
+        r.restrictHelperClass = null;
+        r.restrictDismissMethod = null;
+        if (r.restrictVmCandidates.size() != 1) return;
+        if (r.restrictHelperCandidates.size() != 1) return;
+        String vmClass = r.restrictVmCandidates.get(0);
+        String helperClass = r.restrictHelperCandidates.get(0);
+        String vmDesc = "L" + vmClass.replace('.', '/') + ";";
+        String helperDesc = "L" + helperClass.replace('.', '/') + ";";
+        RestrictLambdaCandidate chosen = null;
+        for (RestrictLambdaCandidate c : r.restrictLambdaCandidates) {
+            if (!c.castDescs.contains(vmDesc)) continue;
+            int helperInvokes = 0;
+            for (String d : c.invokeClassDescs) {
+                if (helperDesc.equals(d)) helperInvokes++;
+            }
+            if (helperInvokes < 2) continue;
+            if (chosen != null) return;
+            chosen = c;
+        }
+        if (chosen == null) return;
+        // State holder: a check-cast target with exactly one boolean
+        // field that implements another check-cast target (the
+        // menu-state interface). Exactly one.
+        String stateDesc = null;
+        for (String cast : chosen.castDescs) {
+            List<String> ifaces = r.singleBooleanFieldClasses.get(cast);
+            if (ifaces == null) continue;
+            boolean implementsCast = false;
+            for (String iface : ifaces) {
+                if (chosen.castDescs.contains(iface)) {
+                    implementsCast = true;
+                    break;
+                }
+            }
+            if (!implementsCast) continue;
+            if (stateDesc != null) return;
+            stateDesc = cast;
+        }
+        if (stateDesc == null) return;
+        r.restrictLambdaClass = chosen.className;
+        r.restrictVmClass = vmClass;
+        r.restrictStateClass = descriptorToClass(stateDesc);
+        r.restrictHelperClass = helperClass;
+        if (r.restrictDismissCandidates.size() == 1) {
+            r.restrictDismissMethod = r.restrictDismissCandidates.get(0);
+        }
     }
 
     private static String methodKey(String classDesc, String name,

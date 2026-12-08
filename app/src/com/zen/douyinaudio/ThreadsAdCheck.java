@@ -6,9 +6,7 @@ import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.Iterator;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -134,6 +132,92 @@ public final class ThreadsAdCheck {
     private ThreadsAdCheck() {
     }
 
+    // App's own sponsored判定 (v3.36): static (feedItem)->boolean
+    // discovered by ThreadsHook from the dex anchor string
+    // "BarcelonaFeedSponsoredModelIdentifier" (457: X.04Z.A01).
+    // Ads are ordinary THREAD-unit posts whose Media carries the
+    // sponsored mark, so unit/Ad4ad checks alone never see them.
+    // Null = not installed (fail-open, previous behaviour).
+    private static volatile Method sponsoredCheckMethod;
+    private static volatile Class<?> sponsoredFeedItemClass;
+
+    public static void setSponsoredCheck(Method m, Class<?> feedItemClass) {
+        sponsoredCheckMethod = m;
+        sponsoredFeedItemClass = feedItemClass;
+    }
+
+    // True only when the app's own check says sponsored. Fail-open
+    // on any error / wrong type / not installed. Never throws.
+    public static boolean isSponsoredByAppCheck(Object item) {
+        try {
+            Method m = sponsoredCheckMethod;
+            Class<?> fc = sponsoredFeedItemClass;
+            if (m == null || fc == null || item == null) return false;
+            if (!fc.isInstance(item)) return false;
+            Object v = m.invoke(null, item);
+            return Boolean.TRUE.equals(v);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    // Row-level sponsored判定 (v3.37 cold-start filter): the same
+    // helper chain the feed's mapToFeedRows combine lambda uses to
+    // label a row item "ad"/"post" (457: X.4DA.A00(wrapper)->Media,
+    // X.05D.A00(Media-as-tree)->model, X.05F.A00(model)->boolean
+    // reading is_sponsored). Discovered by shape in ThreadsDexScan,
+    // validated exactly-one, installed by ThreadsHook. Null = not
+    // installed (fail-open: row items pass through unfiltered).
+    private static volatile Method rowMediaExtractor;
+    private static volatile Method rowSponsoredWrap;
+    private static volatile Method rowSponsoredCheck;
+    private static volatile Class<?> rowWrapperClass;
+    private static volatile Class<?> rowMediaClass;
+
+    public static void setRowSponsoredChain(Method extractor, Method wrap,
+                                            Method check,
+                                            Class<?> wrapperClass,
+                                            Class<?> mediaClass) {
+        rowMediaExtractor = extractor;
+        rowSponsoredWrap = wrap;
+        rowSponsoredCheck = check;
+        rowWrapperClass = wrapperClass;
+        rowMediaClass = mediaClass;
+    }
+
+    public static boolean rowSponsoredChainInstalled() {
+        return rowMediaExtractor != null && rowSponsoredWrap != null
+                && rowSponsoredCheck != null;
+    }
+
+    // True only when the app's own row chain proves the item
+    // sponsored. Non-thread wrappers (recommendations / suggested /
+    // netego) yield a null Media from the extractor and pass;
+    // any error / wrong type / not installed passes (fail-open).
+    // Never throws.
+    public static boolean isSponsoredRowItem(Object wrapper) {
+        try {
+            Method extractor = rowMediaExtractor;
+            Method wrap = rowSponsoredWrap;
+            Method check = rowSponsoredCheck;
+            Class<?> wc = rowWrapperClass;
+            Class<?> mc = rowMediaClass;
+            if (extractor == null || wrap == null || check == null
+                    || wc == null || mc == null || wrapper == null) {
+                return false;
+            }
+            if (!wc.isInstance(wrapper)) return false;
+            Object media = extractor.invoke(null, wrapper);
+            if (media == null || !mc.isInstance(media)) return false;
+            Object model = wrap.invoke(null, media);
+            if (model == null) return false;
+            Object v = check.invoke(null, model);
+            return Boolean.TRUE.equals(v);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     public static boolean isAdUnitName(String name) {
         if (name == null) return false;
         String n = name.toUpperCase(java.util.Locale.US);
@@ -147,6 +231,7 @@ public final class ThreadsAdCheck {
 
     public static boolean isAd(Object item) {
         if (item == null) return false;
+        if (isSponsoredByAppCheck(item)) return true;
         if (isAdTree(item)) return true;
         if (hasAd4adField(item)) return true;
         Accessor a = accessorFor(item.getClass());
@@ -161,174 +246,6 @@ public final class ThreadsAdCheck {
         // Check both accessors: .name() may be lowercase ("ad") while
         // .toString() returns the stored value ("AD"), or vice versa.
         return isAdUnitName(e.name()) || isAdUnitName(e.toString());
-    }
-
-    // One-line description of a feed item for diagnostics: element
-    // class, unit-type enum name()/toString(), Ad4ad-field presence,
-    // and the classifier's verdict. Never throws; reuses the cached
-    // accessor, so it is cheap enough to call on sampled items only.
-    // (v3.32: answers "ad items present but unrecognised?" on-device.
-    // A sample showing unit=AD/AD but isAd=false would be a definite
-    // classifier bug; unit=THREAD isAd=false is organic.)
-    public static String describeItem(Object item) {
-        if (item == null) return "null";
-        try {
-            String cls = item.getClass().getSimpleName();
-            String unit = "?";
-            try {
-                Accessor a = accessorFor(item.getClass());
-                if (a != NONE) {
-                    Enum<?> e = a.unitEnum(item);
-                    if (e != null) unit = e.name() + "/" + e.toString();
-                }
-            } catch (Throwable ignored) {
-            }
-            boolean ad4ad = false;
-            try {
-                ad4ad = hasAd4adField(item);
-            } catch (Throwable ignored) {
-            }
-            boolean ad = false;
-            try {
-                ad = isAd(item);
-            } catch (Throwable ignored) {
-            }
-            return "cls=" + cls + " unit=" + unit + " ad4ad=" + ad4ad + " isAd=" + ad;
-        } catch (Throwable t) {
-            return "describe failed: " + t;
-        }
-    }
-
-    // The unit-type value the classifier reads, as a single
-    // uppercased key for diagnostics (v3.35). The enum's name(), or
-    // its toString() when the name is obfuscated (457: name "A04",
-    // toString "AD"). "?" when no unit is readable. An item whose
-    // unit is organic but whose Ad4ad field is set reports
-    // "AD4AD(field)" so the field signal is not hidden by the unit.
-    // Pando trees report their unit_type string field. Never throws.
-    public static String unitNameOf(Object item) {
-        if (item == null) return "?";
-        try {
-            if (isTree(item)) {
-                String t = treeUnitType(item);
-                if (t != null && !t.isEmpty()) {
-                    return t.toUpperCase(java.util.Locale.US);
-                }
-                return "?";
-            }
-            Accessor a = accessorFor(item.getClass());
-            if (a != NONE) {
-                Enum<?> e = a.unitEnum(item);
-                if (e != null) {
-                    String n = e.name();
-                    String t = e.toString();
-                    String key = n;
-                    if (!n.equals(t)
-                            && (isAdUnitName(t) || looksObfuscated(n))) {
-                        key = t;
-                    }
-                    key = key.toUpperCase(java.util.Locale.US);
-                    if (isAdUnitName(key)) return key;
-                    if (hasAd4adField(item)) return "AD4AD(field)";
-                    return key;
-                }
-            }
-            if (hasAd4adField(item)) return "AD4AD(field)";
-        } catch (Throwable ignored) {
-        }
-        return "?";
-    }
-
-    // 457-style obfuscated enum constant name: "A04", "AA0" — short,
-    // starts with 'A', carries a digit. Real unit names ("AD",
-    // "THREAD") never look like this.
-    private static boolean looksObfuscated(String n) {
-        if (n == null || n.length() != 3) return false;
-        if (n.charAt(0) != 'A') return false;
-        return Character.isDigit(n.charAt(1))
-                || Character.isDigit(n.charAt(2));
-    }
-
-    // Row-pipeline sampler unit (v3.35): the row mapper's item
-    // argument is a thin wrapper (X.3zX in 457: a single-field data
-    // class) around the payload (X.756), which carries the unit-type
-    // enum via a no-arg accessor (BaI()). unitNameOf already covers
-    // one level of nesting through the classifier's NestedAccessor;
-    // unwrap explicitly as well (at most twice) for deeper chains.
-    // Only plain-object fields are followed — never JDK, String,
-    // number, boolean, collection or map values. Never throws.
-    public static String rowUnitOf(Object item) {
-        if (item == null) return "?";
-        Object cur = item;
-        for (int depth = 0; depth <= 2; depth++) {
-            String u = unitNameOf(cur);
-            if (!"?".equals(u)) return u;
-            Object next = singlePayloadField(cur);
-            if (next == null || next == cur) return "?";
-            cur = next;
-        }
-        return "?";
-    }
-
-    private static Object singlePayloadField(Object o) {
-        try {
-            Class<?> c = o.getClass();
-            if (c.getName().startsWith("java.")) return null;
-            for (Class<?> k = c; k != null && k != Object.class;
-                    k = k.getSuperclass()) {
-                Field[] fields;
-                try {
-                    fields = k.getDeclaredFields();
-                } catch (Throwable ignored) {
-                    continue;
-                }
-                for (Field f : fields) {
-                    if (Modifier.isStatic(f.getModifiers())) continue;
-                    Class<?> t = f.getType();
-                    if (t.isPrimitive() || t.isEnum() || t.isArray()
-                            || t == String.class
-                            || Number.class.isAssignableFrom(t)
-                            || t == Boolean.class
-                            || java.util.Collection.class.isAssignableFrom(t)
-                            || java.util.Map.class.isAssignableFrom(t)) {
-                        continue;
-                    }
-                    try {
-                        f.setAccessible(true);
-                        Object v = f.get(o);
-                        if (v != null) return v;
-                    } catch (Throwable ignored) {
-                    }
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-        return null;
-    }
-
-    // Full-batch unit distribution (v3.35): count of the unit value
-    // the classifier reads across the WHOLE list (not just the first
-    // 3 samples), e.g. "items=157 THREAD=150 AD=3 AD4AD=1 ?=2".
-    // First-seen key order. Never throws.
-    public static String batchUnitDistribution(List<?> list) {
-        if (list == null) return "items=0";
-        Map<String, Integer> counts = new LinkedHashMap<String, Integer>();
-        for (Object o : list) {
-            String u;
-            try {
-                u = unitNameOf(o);
-            } catch (Throwable ignored) {
-                u = "?";
-            }
-            Integer c = counts.get(u);
-            counts.put(u, c == null ? 1 : c + 1);
-        }
-        StringBuilder sb = new StringBuilder();
-        sb.append("items=").append(list.size());
-        for (Map.Entry<String, Integer> e : counts.entrySet()) {
-            sb.append(' ').append(e.getKey()).append('=').append(e.getValue());
-        }
-        return sb.toString();
     }
 
     // New list minus ad items (null-safe; never throws).
@@ -447,23 +364,6 @@ public final class ThreadsAdCheck {
         } catch (Throwable ignored) {
         }
         return false;
-    }
-
-    // The unit_type string field of a Pando tree, or null (v3.35:
-    // used by unitNameOf so tree items report a unit instead of "?").
-    private static String treeUnitType(Object item) {
-        resolveTreeMethods(item);
-        if (treeGetString == null) return null;
-        try {
-            for (String f : TREE_TYPE_FIELDS) {
-                Object v = treeGetString.invoke(item, f);
-                if (v instanceof String && !((String) v).isEmpty()) {
-                    return (String) v;
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-        return null;
     }
 
     private static void resolveTreeMethods(Object item) {
@@ -594,4 +494,25 @@ public final class ThreadsAdCheck {
         }
         return false;
     }
+
+    // Diagnostic one-liner for a feed/tree item (restored v3.39;
+    // used by the Pando layer sampler). Never throws.
+    public static String describeItem(Object item) {
+        try {
+            if (item == null) return "null";
+            String cls = item.getClass().getSimpleName();
+            String unit = "?";
+            Accessor a = accessorFor(item.getClass());
+            if (a != NONE) {
+                Enum<?> e = a.unitEnum(item);
+                if (e != null) unit = e.name() + "/" + e.toString();
+            }
+            return "cls=" + cls + " unit=" + unit
+                    + " ad4ad=" + hasAd4adField(item)
+                    + " isAd=" + isAd(item);
+        } catch (Throwable t) {
+            return "describe failed: " + t;
+        }
+    }
+
 }
