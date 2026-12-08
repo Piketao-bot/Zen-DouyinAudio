@@ -6,7 +6,9 @@ import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -197,6 +199,138 @@ public final class ThreadsAdCheck {
         }
     }
 
+    // The unit-type value the classifier reads, as a single
+    // uppercased key for diagnostics (v3.35). The enum's name(), or
+    // its toString() when the name is obfuscated (457: name "A04",
+    // toString "AD"). "?" when no unit is readable. An item whose
+    // unit is organic but whose Ad4ad field is set reports
+    // "AD4AD(field)" so the field signal is not hidden by the unit.
+    // Pando trees report their unit_type string field. Never throws.
+    public static String unitNameOf(Object item) {
+        if (item == null) return "?";
+        try {
+            if (isTree(item)) {
+                String t = treeUnitType(item);
+                if (t != null && !t.isEmpty()) {
+                    return t.toUpperCase(java.util.Locale.US);
+                }
+                return "?";
+            }
+            Accessor a = accessorFor(item.getClass());
+            if (a != NONE) {
+                Enum<?> e = a.unitEnum(item);
+                if (e != null) {
+                    String n = e.name();
+                    String t = e.toString();
+                    String key = n;
+                    if (!n.equals(t)
+                            && (isAdUnitName(t) || looksObfuscated(n))) {
+                        key = t;
+                    }
+                    key = key.toUpperCase(java.util.Locale.US);
+                    if (isAdUnitName(key)) return key;
+                    if (hasAd4adField(item)) return "AD4AD(field)";
+                    return key;
+                }
+            }
+            if (hasAd4adField(item)) return "AD4AD(field)";
+        } catch (Throwable ignored) {
+        }
+        return "?";
+    }
+
+    // 457-style obfuscated enum constant name: "A04", "AA0" — short,
+    // starts with 'A', carries a digit. Real unit names ("AD",
+    // "THREAD") never look like this.
+    private static boolean looksObfuscated(String n) {
+        if (n == null || n.length() != 3) return false;
+        if (n.charAt(0) != 'A') return false;
+        return Character.isDigit(n.charAt(1))
+                || Character.isDigit(n.charAt(2));
+    }
+
+    // Row-pipeline sampler unit (v3.35): the row mapper's item
+    // argument is a thin wrapper (X.3zX in 457: a single-field data
+    // class) around the payload (X.756), which carries the unit-type
+    // enum via a no-arg accessor (BaI()). unitNameOf already covers
+    // one level of nesting through the classifier's NestedAccessor;
+    // unwrap explicitly as well (at most twice) for deeper chains.
+    // Only plain-object fields are followed — never JDK, String,
+    // number, boolean, collection or map values. Never throws.
+    public static String rowUnitOf(Object item) {
+        if (item == null) return "?";
+        Object cur = item;
+        for (int depth = 0; depth <= 2; depth++) {
+            String u = unitNameOf(cur);
+            if (!"?".equals(u)) return u;
+            Object next = singlePayloadField(cur);
+            if (next == null || next == cur) return "?";
+            cur = next;
+        }
+        return "?";
+    }
+
+    private static Object singlePayloadField(Object o) {
+        try {
+            Class<?> c = o.getClass();
+            if (c.getName().startsWith("java.")) return null;
+            for (Class<?> k = c; k != null && k != Object.class;
+                    k = k.getSuperclass()) {
+                Field[] fields;
+                try {
+                    fields = k.getDeclaredFields();
+                } catch (Throwable ignored) {
+                    continue;
+                }
+                for (Field f : fields) {
+                    if (Modifier.isStatic(f.getModifiers())) continue;
+                    Class<?> t = f.getType();
+                    if (t.isPrimitive() || t.isEnum() || t.isArray()
+                            || t == String.class
+                            || Number.class.isAssignableFrom(t)
+                            || t == Boolean.class
+                            || java.util.Collection.class.isAssignableFrom(t)
+                            || java.util.Map.class.isAssignableFrom(t)) {
+                        continue;
+                    }
+                    try {
+                        f.setAccessible(true);
+                        Object v = f.get(o);
+                        if (v != null) return v;
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    // Full-batch unit distribution (v3.35): count of the unit value
+    // the classifier reads across the WHOLE list (not just the first
+    // 3 samples), e.g. "items=157 THREAD=150 AD=3 AD4AD=1 ?=2".
+    // First-seen key order. Never throws.
+    public static String batchUnitDistribution(List<?> list) {
+        if (list == null) return "items=0";
+        Map<String, Integer> counts = new LinkedHashMap<String, Integer>();
+        for (Object o : list) {
+            String u;
+            try {
+                u = unitNameOf(o);
+            } catch (Throwable ignored) {
+                u = "?";
+            }
+            Integer c = counts.get(u);
+            counts.put(u, c == null ? 1 : c + 1);
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("items=").append(list.size());
+        for (Map.Entry<String, Integer> e : counts.entrySet()) {
+            sb.append(' ').append(e.getKey()).append('=').append(e.getValue());
+        }
+        return sb.toString();
+    }
+
     // New list minus ad items (null-safe; never throws).
     public static List<Object> filterAds(List<?> in) {
         List<Object> out = new ArrayList<Object>();
@@ -313,6 +447,23 @@ public final class ThreadsAdCheck {
         } catch (Throwable ignored) {
         }
         return false;
+    }
+
+    // The unit_type string field of a Pando tree, or null (v3.35:
+    // used by unitNameOf so tree items report a unit instead of "?").
+    private static String treeUnitType(Object item) {
+        resolveTreeMethods(item);
+        if (treeGetString == null) return null;
+        try {
+            for (String f : TREE_TYPE_FIELDS) {
+                Object v = treeGetString.invoke(item, f);
+                if (v instanceof String && !((String) v).isEmpty()) {
+                    return (String) v;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
     private static void resolveTreeMethods(Object item) {

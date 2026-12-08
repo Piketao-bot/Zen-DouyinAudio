@@ -34,6 +34,23 @@ import java.util.zip.ZipFile;
 //    (PermalinkAdsUseCase); its A06-style step takes
 //    (UseCase, List) -> void and validates/places ad candidates.
 //
+// v3.35: row-pipeline sampler discovery (diagnostics only, no
+// filtering). The v3.34 cache-read sampler never fired in its 30s
+// session, and the v3.33 log proved a real 157-item batch reached
+// a hooked boundary (X.3Zo.A00) with zero classifier-flagged ads.
+// Offline dex research (RowProbe, proper instruction-width decode)
+// found the row pipeline: FeedRowPipelineUseCase.mapToFeedRows'
+// combine lambda calls X.4Fz.A00 once per item; A00's params are
+// (X.3zX wrapper, X.4EA state, X.3nq feed-kind enum, X.4Cz, ...)
+// -> List (rows). X.3nq is the feed KIND (FOR_YOU, FOLLOWING...),
+// not the unit type; the backing item's unit lives on the payload
+// X.756 (field A04 : X.3AH, accessor BaI()), reached by unwrapping
+// the 3zX wrapper's single field. The scanner finds the row mapper
+// by shape from the lambda's invoke targets (no obfuscated name is
+// hard-coded) and validates it (static + >= 4 List-returning
+// siblings in its class); the hook then samples the unit via
+// ThreadsAdCheck.rowUnitOf. See ThreadsHook.installRowSampler.
+//
 // What it reports:
 //  - feedItemClass: the feed item union class (field of type
 //    Ad4adDictImpl), plus its no-arg enum-returning accessor candidates.
@@ -116,6 +133,30 @@ public final class ThreadsDexScan {
         public final List<MethodRef> saveToggleCandidates = new ArrayList<MethodRef>();
         public final List<MethodRef> saveOpCandidates = new ArrayList<MethodRef>();
         public String mediaIdMethod;
+        // v3.35 row-pipeline sampler (diagnostics only): the row
+        // mapper the feed's mapToFeedRows pipeline calls once per
+        // item (X.4Fz.A00 in 457), found by shape from the combine
+        // lambda's invoke targets (static, returns List, >= 10
+        // params, an enum (feed-kind) parameter). rowMapperUnitArg
+        // is the index of that enum parameter (2 in 457). Null/-1
+        // when discovery did not find exactly one validated
+        // candidate — the sampler then does not install (fail-safe).
+        public MethodRef rowMapper;
+        public int rowMapperUnitArg = -1;
+        // Intermediate discovery state (pass 2): row-mapper
+        // candidates with their enum-arg index, per-class counts of
+        // List-returning methods, and per-method static flags, for
+        // validateRowMapper(). Also the global enum descriptors
+        // (filled by pass 1) used to spot the enum parameter.
+        public final List<MethodRef> rowMapperCandidates =
+                new ArrayList<MethodRef>();
+        public final List<Integer> rowMapperCandidateUnitArgs =
+                new ArrayList<Integer>();
+        public final java.util.Map<String, Integer> listReturnCounts =
+                new java.util.HashMap<String, Integer>();
+        public final java.util.Map<String, Boolean> methodStaticFlags =
+                new java.util.HashMap<String, Boolean>();
+        public final Set<String> enumDescs = new HashSet<String>();
         // Legacy v3.28 rules (fallback for older versions).
         public final List<MethodRef> legacyBoundary = new ArrayList<MethodRef>();
         public final List<MethodRef> legacyPermalink = new ArrayList<MethodRef>();
@@ -154,7 +195,8 @@ public final class ThreadsDexScan {
         }
         // Pass 1: enum descriptors (global, cross-dex) + feed item class
         // + its enum-accessor candidates. Pass 2: boundary candidates,
-        // permalink A06, legacy rules.
+        // permalink A06, legacy rules, row-mapper candidates. Then the
+        // row-mapper validation (needs the full pass-2 maps).
         try {
             pass1(apkPaths, r);
         } catch (Throwable t) {
@@ -165,13 +207,17 @@ public final class ThreadsDexScan {
         } catch (Throwable t) {
             if (r.error == null) r.error = "pass2: " + t;
         }
+        try {
+            validateRowMapper(r);
+        } catch (Throwable t) {
+            if (r.error == null) r.error = "rowMapper: " + t;
+        }
         return r;
     }
 
     // ---- pass 1 ----
 
     private static void pass1(List<String> apkPaths, Result r) {
-        Set<String> enumDescs = new HashSet<String>();
         for (String path : apkPaths) {
             if (path == null) continue;
             ZipFile zf = null;
@@ -182,7 +228,7 @@ public final class ThreadsDexScan {
                     ZipEntry ze = e.nextElement();
                     if (ze.getName() == null || !ze.getName().endsWith(".dex")) continue;
                     byte[] dex = readAll(zf.getInputStream(ze));
-                    collectEnums(dex, enumDescs);
+                    collectEnums(dex, r.enumDescs);
                 }
             } catch (Throwable t) {
                 if (r.error == null) r.error = "pass1 zip: " + t;
@@ -202,7 +248,7 @@ public final class ThreadsDexScan {
                     ZipEntry ze = e.nextElement();
                     if (ze.getName() == null || !ze.getName().endsWith(".dex")) continue;
                     byte[] dex = readAll(zf.getInputStream(ze));
-                    findFeedItem(dex, enumDescs, r);
+                    findFeedItem(dex, r.enumDescs, r);
                 }
             } catch (Throwable t) {
                 if (r.error == null) r.error = "pass1 zip: " + t;
@@ -367,6 +413,34 @@ public final class ThreadsDexScan {
                 boolean isAbstract = (m.access & ACC_ABSTRACT) != 0;
                 String name = t.methodNames[m.methodIdx];
                 if (isAbstract || m.codeOff == 0) continue;
+                // v3.35: validation data for the row-mapper
+                // candidates — per-class count of List-returning
+                // methods, and the static flag of each such method.
+                if (LIST_TYPE.equals(ret)) {
+                    Integer c = r.listReturnCounts.get(classDesc);
+                    r.listReturnCounts.put(classDesc,
+                            c == null ? 1 : c + 1);
+                    r.methodStaticFlags.put(
+                            methodKey(classDesc, name, params, ret),
+                            Boolean.valueOf(isStatic));
+                }
+                // v3.35: row-mapper candidates. The combine lambda of
+                // FeedRowPipelineUseCase.mapToFeedRows invokes the row
+                // mapper once per feed item (X.4Fz.A00 in 457). Find
+                // its invoke targets (proper instruction-width walk —
+                // the naive per-unit scan misreads operands as
+                // opcodes) and keep the ones with the row-mapper
+                // shape: static, returns List, >= 10 params, first
+                // param an object type, one later param an enum type
+                // (the feed-kind parameter). The class name is an
+                // unobfuscated Kotlin-generated name; no obfuscated
+                // method or class name is hard-coded.
+                if (className.contains("FeedRowPipelineUseCase")
+                        && className.contains("mapToFeedRows")
+                        && className.contains("combine")
+                        && "invokeSuspend".equals(name)) {
+                    collectRowMapperCandidates(b, m.codeOff, t, r);
+                }
                 // Media video accessors: no-arg methods on Media
                 // returning List whose code references the marker string.
                 // (457: AA8 references "video_versions", A8G
@@ -459,6 +533,155 @@ public final class ThreadsDexScan {
                 }
             }
         }
+    }
+
+    // ---- v3.35 row-mapper discovery ----
+
+    // Walk the combine lambda's invokeSuspend code and collect the
+    // invoke targets with the row-mapper shape (see parseDex).
+    private static void collectRowMapperCandidates(byte[] b, int codeOff,
+                                                   DexTables t, Result r) {
+        for (int tidx : codeInvokeTargets(b, codeOff)) {
+            if (tidx < 0 || tidx >= t.methodNames.length) continue;
+            String tClass = t.methodClasses[tidx];
+            String tName = t.methodNames[tidx];
+            int tProto = t.methodProtos[tidx];
+            if (tProto < 0 || tProto >= t.protoParams.length) continue;
+            String[] tParams = t.protoParams[tProto];
+            String tRet = t.protoReturn[tProto];
+            if (!LIST_TYPE.equals(tRet) || tParams.length < 10) continue;
+            if (!tParams[0].startsWith("L")) continue;
+            int unitArg = -1;
+            for (int j = 1; j < tParams.length; j++) {
+                if (r.enumDescs.contains(tParams[j])) {
+                    unitArg = j;
+                    break;
+                }
+            }
+            if (unitArg < 0) continue;
+            MethodRef cand = new MethodRef(descriptorToClass(tClass), tName,
+                    tParams, tRet, new ArrayList<Integer>(), null);
+            boolean dup = false;
+            for (MethodRef e : r.rowMapperCandidates) {
+                if (e.toString().equals(cand.toString())) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                r.rowMapperCandidates.add(cand);
+                r.rowMapperCandidateUnitArgs.add(Integer.valueOf(unitArg));
+            }
+        }
+    }
+
+    // Pick the row mapper from the combine-lambda candidates.
+    // Validated: static, and its declaring class has >= 4
+    // List-returning methods (the A00-A0C sibling family in 457).
+    // Exactly one must pass; otherwise no row sampler installs
+    // (fail-safe — an ambiguous or missing mapper is not guessed).
+    private static void validateRowMapper(Result r) {
+        MethodRef chosen = null;
+        int chosenUnitArg = -1;
+        for (int i = 0; i < r.rowMapperCandidates.size(); i++) {
+            MethodRef c = r.rowMapperCandidates.get(i);
+            String classDesc = "L" + c.className.replace('.', '/') + ";";
+            Boolean st = r.methodStaticFlags.get(methodKey(
+                    classDesc, c.methodName, c.paramDescs, c.returnDesc));
+            if (st == null || !st.booleanValue()) continue;
+            Integer n = r.listReturnCounts.get(classDesc);
+            if (n == null || n.intValue() < 4) continue;
+            if (chosen != null) {
+                r.rowMapper = null;
+                r.rowMapperUnitArg = -1;
+                return;
+            }
+            chosen = c;
+            chosenUnitArg = r.rowMapperCandidateUnitArgs.get(i).intValue();
+        }
+        r.rowMapper = chosen;
+        r.rowMapperUnitArg = chosenUnitArg;
+    }
+
+    private static String methodKey(String classDesc, String name,
+                                    String[] params, String ret) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(classDesc).append('.').append(name).append('(');
+        for (int i = 0; i < params.length; i++) {
+            if (i > 0) sb.append(',');
+            sb.append(params[i]);
+        }
+        sb.append(")->").append(ret);
+        return sb.toString();
+    }
+
+    // Dalvik instruction widths (same table as the offline
+    // FeedProbe). The naive "every 16-bit unit is an opcode" scan
+    // misreads operand units as invoke opcodes (v3.28 bug class);
+    // the row-mapper discovery needs exact invoke targets, so the
+    // code is walked instruction by instruction.
+    private static int insnWidth(int op) {
+        switch (op) {
+            case 0x02: case 0x05: case 0x08: case 0x13: case 0x15: case 0x16:
+            case 0x19: case 0x1a: case 0x1c: case 0x1f: case 0x20: case 0x22:
+            case 0x23: case 0x29: case 0x2d: case 0x2e: case 0x2f: case 0x30:
+            case 0x31: case 0x32: case 0x33: case 0x34: case 0x35: case 0x36:
+            case 0x37: case 0x38: case 0x39: case 0x3a: case 0x3b: case 0x3c:
+            case 0x3d: case 0x44: case 0x45: case 0x46: case 0x47: case 0x48:
+            case 0x49: case 0x4a: case 0x4b: case 0x4c: case 0x4d: case 0x4e:
+            case 0x4f: case 0x50: case 0x51: case 0x52: case 0x53: case 0x54:
+            case 0x55: case 0x56: case 0x57: case 0x58: case 0x59: case 0x5a:
+            case 0x5b: case 0x5c: case 0x5d: case 0x5e: case 0x5f: case 0x60:
+            case 0x61: case 0x62: case 0x63: case 0x64: case 0x65: case 0x66:
+            case 0x67: case 0x68: case 0x69: case 0x6a: case 0x6b: case 0x6c:
+            case 0x6d: case 0x90: case 0x91: case 0x92: case 0x93: case 0x94:
+            case 0x95: case 0x96: case 0x97: case 0x98: case 0x99: case 0x9a:
+            case 0x9b: case 0x9c: case 0x9d: case 0x9e: case 0x9f: case 0xa0:
+            case 0xa1: case 0xa2: case 0xa3: case 0xa4: case 0xa5: case 0xa6:
+            case 0xa7: case 0xa8: case 0xa9: case 0xaa: case 0xab: case 0xac:
+            case 0xad: case 0xae: case 0xaf: case 0xd0: case 0xd1: case 0xd2:
+            case 0xd3: case 0xd4: case 0xd5: case 0xd6: case 0xd7: case 0xd8:
+            case 0xd9: case 0xda: case 0xdb: case 0xdc: case 0xdd: case 0xde:
+            case 0xdf: case 0xe0: case 0xe1: case 0xe2: case 0xfd: case 0xfe:
+                return 2;
+            case 0x03: case 0x06: case 0x09: case 0x14: case 0x17: case 0x1b:
+            case 0x24: case 0x25: case 0x26: case 0x2a: case 0x2b: case 0x2c:
+            case 0x6e: case 0x6f: case 0x70: case 0x71: case 0x72: case 0x74:
+            case 0x75: case 0x76: case 0x77: case 0x78: case 0xfb: case 0xfc:
+                return 3;
+            case 0x18: return 5;
+            case 0xfa: return 4;
+            default: return 1;
+        }
+    }
+
+    // Method indices invoked by a code item (invoke opcodes
+    // 0x6e-0x72, 0x74-0x78, 0xfa; the method reference is the unit
+    // right after the opcode unit). Width-walked, not naive-scanned.
+    private static List<Integer> codeInvokeTargets(byte[] b, int codeOff) {
+        List<Integer> out = new ArrayList<Integer>();
+        try {
+            int insnsSize = u32(b, codeOff + 12);
+            int insnsOff = codeOff + 16;
+            if (insnsSize <= 0 || insnsSize > 1000000) return out;
+            if (insnsOff + insnsSize * 2 > b.length) return out;
+            int i = 0;
+            while (i < insnsSize) {
+                int unit = u16(b, insnsOff + i * 2);
+                int op = unit & 0xff;
+                int w = insnWidth(op);
+                if (w <= 0) w = 1;
+                if ((op >= 0x6e && op <= 0x72) || (op >= 0x74 && op <= 0x78)
+                        || op == 0xfa) {
+                    if (i + 1 < insnsSize) {
+                        out.add(Integer.valueOf(u16(b, insnsOff + (i + 1) * 2)));
+                    }
+                }
+                i += w;
+            }
+        } catch (Throwable ignored) {
+        }
+        return out;
     }
 
     // ---- dex tables + class data parsing ----

@@ -176,6 +176,11 @@ public final class ThreadsHook {
     private static final AtomicInteger cacheReadCalls = new AtomicInteger(0);
     private static final AtomicInteger cacheReadTotalItems = new AtomicInteger(0);
     private static final AtomicBoolean cacheReadInstalled = new AtomicBoolean(false);
+    // v3.35 row-pipeline sampler counters (see installRowSampler):
+    // row-mapper calls, and how many backing items had an ad unit.
+    private static final AtomicInteger rowCalls = new AtomicInteger(0);
+    private static final AtomicInteger rowAdUnits = new AtomicInteger(0);
+    private static final AtomicBoolean rowSamplerInstalled = new AtomicBoolean(false);
 
     // Views whose ad card was already hidden (main-thread use only).
     private static final WeakHashMap<View, Boolean> labelDone = new WeakHashMap<View, Boolean>();
@@ -334,6 +339,8 @@ public final class ThreadsHook {
                     + ", saveToggle=" + r.saveToggleCandidates.size()
                     + ", saveOp=" + r.saveOpCandidates.size()
                     + ", mediaId=" + r.mediaIdMethod
+                    + ", rowMapper=" + r.rowMapper
+                    + ", rowUnitArg=" + r.rowMapperUnitArg
                     + (r.error != null ? ", err=" + r.error : ""));
             // Validate the unit-type accessor at runtime: the enum it
             // returns must declare ad/recommendation constants (checked
@@ -513,6 +520,9 @@ public final class ThreadsHook {
         // v3.34: read-only sampler on the cache read window (see
         // installCacheReadSampler) — diagnostic only, no filtering.
         installCacheReadSampler();
+        // v3.35: read-only sampler on the row pipeline (see
+        // installRowSampler) — diagnostic only, no filtering.
+        installRowSampler();
         // Retry the video-download hook install in case the use-case
         // class was not loadable at init() time (init is idempotent).
         ThreadsVideoSave.init(appLoader);
@@ -642,6 +652,23 @@ public final class ThreadsHook {
     // are still visible -> render-time injection, sample the row
     // pipeline next.
     //
+    // v3.35 (ad-block evidence round 2, diagnostics only — NO
+    // filtering change): the v3.34 cache sampler never fired in its
+    // 30s session, and the v3.33 log proved a real 157-item batch
+    // reached X.3Zo.A00 with zero classifier-flagged ads. Two new
+    // read-only samplers: (a) row pipeline — the mapToFeedRows
+    // combine lambda's row mapper (X.4Fz.A00 in 457,
+    // shape-discovered) is hooked afterHookedMethod; each call logs
+    // the backing item's unit (rowUnitOf unwraps the X.3zX wrapper
+    // to the X.756 payload's unit enum), the feed kind (FOR_YOU
+    // etc.) and the rows produced, first 5 + every 25th
+    // ("row sample: unit=.. kind=.. rows=.."); (b) full-batch unit
+    // distribution — when a boundary list has > 5 items, the unit
+    // values across the WHOLE list are counted ("boundary batch
+    // dist: items=N THREAD=.. AD=.. ?=.."). Both counters also feed
+    // the boundary summary line (rowCalls=/rowAd=). Classifier
+    // unchanged.
+    //
     // Discovery: BarcelonaFeedCache (unobfuscated in 457) must have
     // exactly one (int)->List method (verified offline: A07, the only
     // one; its callers are Cache.A09 and the suspend read Cache.A0J);
@@ -700,6 +727,79 @@ public final class ThreadsHook {
         }
     }
 
+    // ---------- v3.35: row-pipeline sampler (diagnostic only) ----------
+    //
+    // The v3.34 cache-read sampler never fired in its 30s session,
+    // and the v3.33 log proved a real 157-item batch reached a hooked
+    // boundary (X.3Zo.A00) with zero classifier-flagged ads — so
+    // either ads are injected at render time (row building) or the
+    // classifier is blind to Play-variant ad items. This sampler
+    // hooks the row mapper the feed's mapToFeedRows pipeline calls
+    // once per item (X.4Fz.A00 in 457, discovered by shape from the
+    // combine lambda — see ThreadsDexScan) and logs, read-only, the
+    // backing item's unit (via ThreadsAdCheck.rowUnitOf: unwrap the
+    // X.3zX wrapper, read the payload's unit-type enum), the feed
+    // kind (FOR_YOU etc., the mapper's enum parameter), and how many
+    // rows the item produced. No filtering, no behaviour change.
+    // Decision rule: row samples showing unit=AD/AD4AD while ads are
+    // visible -> render-time injection confirmed, next build hooks
+    // the row path; all-THREAD rows + a boundary batch dist showing
+    // AD>0 -> ads ARE in the lists and the classifier is blind.
+    private static void installRowSampler() {
+        if (!rowSamplerInstalled.compareAndSet(false, true)) return;
+        if (scanResult == null || scanResult.rowMapper == null) {
+            log("row sampler: no validated row mapper, not installing");
+            return;
+        }
+        final ThreadsDexScan.MethodRef m = scanResult.rowMapper;
+        final int unitArg = scanResult.rowMapperUnitArg;
+        try {
+            Class<?> clazz = Class.forName(m.className, false, appLoader);
+            Class<?>[] params = resolveParams(m);
+            hookWithParams(clazz, m.methodName, params,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                int n = rowCalls.incrementAndGet();
+                                String unit = "?";
+                                String kind = "?";
+                                int rows = -1;
+                                try {
+                                    if (param.args != null && param.args.length > 0) {
+                                        unit = ThreadsAdCheck.rowUnitOf(param.args[0]);
+                                    }
+                                    if (param.args != null && unitArg >= 0
+                                            && unitArg < param.args.length
+                                            && param.args[unitArg] instanceof Enum) {
+                                        kind = ((Enum<?>) param.args[unitArg]).name();
+                                    }
+                                } catch (Throwable ignored) {
+                                }
+                                try {
+                                    Object res = param.getResult();
+                                    if (res instanceof List) {
+                                        rows = ((List<?>) res).size();
+                                    }
+                                } catch (Throwable ignored) {
+                                }
+                                if (ThreadsAdCheck.isAdUnitName(unit)) {
+                                    rowAdUnits.incrementAndGet();
+                                }
+                                if (n <= 5 || n % 25 == 0) {
+                                    log("row sample: unit=" + unit + " kind=" + kind
+                                            + " rows=" + rows);
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+            log("row sampler installed: " + m + " unitArg=" + unitArg);
+        } catch (Throwable t) {
+            log("row sampler failed: " + t);
+        }
+    }
+
     // Short tag for a boundary candidate, e.g. "BarcelonaFeedCache.A01".
     private static String shortBoundaryTag(ThreadsDexScan.MethodRef m) {
         String c = m.className;
@@ -748,6 +848,17 @@ public final class ThreadsHook {
                     shown++;
                 }
             }
+            // v3.35: full-batch unit distribution — when a batch has
+            // more than 5 items, count the unit value across the
+            // WHOLE list (not just the first 3 samples). A 157-item
+            // batch with zero AD units proves the classifier is not
+            // the problem; AD>0 proves ads ARE in the lists and the
+            // classifier is blind. Read-only, same unit value the
+            // classifier reads (ThreadsAdCheck.unitNameOf).
+            if (firstList != null && firstList.size() > 5) {
+                log("boundary batch dist: "
+                        + ThreadsAdCheck.batchUnitDistribution(firstList));
+            }
             if (total % 50 == 0) {
                 log("boundary summary: fired=" + total + " removed=" + boundaryRemoved.get()
                         + " pandoCalls=" + pandoCalls.get()
@@ -755,7 +866,9 @@ public final class ThreadsHook {
                         + " permalink=" + permalinkShort.get()
                         + " labelHidden=" + labelHidden.get()
                         + " cacheRead=" + cacheReadCalls.get()
-                        + " cacheItems=" + cacheReadTotalItems.get());
+                        + " cacheItems=" + cacheReadTotalItems.get()
+                        + " rowCalls=" + rowCalls.get()
+                        + " rowAd=" + rowAdUnits.get());
             }
         } catch (Throwable ignored) {
         }
