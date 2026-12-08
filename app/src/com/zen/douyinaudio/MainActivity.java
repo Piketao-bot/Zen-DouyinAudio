@@ -37,7 +37,7 @@ public class MainActivity extends Activity {
                 try {
                     getPackageManager().setComponentEnabledSetting(
                             new ComponentName(MainActivity.this,
-                                    "com.zen.douyinaudio.LauncherAlias"),
+                                    "com.zen.douyinaudio.LauncherAlias2"),
                             PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
                             PackageManager.DONT_KILL_APP);
                     Toast.makeText(MainActivity.this,
