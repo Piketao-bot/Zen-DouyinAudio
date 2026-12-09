@@ -30,7 +30,7 @@ import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
-// Facebook support (1.5-test11), clean-room own code. Isolated
+// Facebook support (1.4), clean-room own code. Isolated
 // branch: watermark-free video save + audio save first (ads
 // later; sweep kept in code but not started). Sweep pattern
 // follows the verified Instagram test36 approach (200ms,
@@ -66,8 +66,47 @@ public final class FacebookHook {
     private static volatile List<String> frozenUrls;
     private static volatile long[] frozenAges;
     private static volatile int[] frozenHits;
+    private static volatile long[] frozenSpans;
     private static volatile float frozenAspect = -1;
     private static volatile float frozenTapYFrac = -1;
+    private static volatile int[] frozenFrame;
+    private static volatile int frozenFrameW, frozenFrameH;
+    private static volatile int[] frozenFrame2;
+    private static volatile int frozenCodecW, frozenCodecH;
+    // Menu-tap snapshot (1.4): binding is frozen at the
+    // ... tap itself, before the sheet opens, so preload bursts
+    // triggered by opening the menu can never enter the cluster
+    // and the user is never asked to replay the video.
+    private static volatile List<Capture> tapSnapshot;
+    private static volatile long tapSnapshotAt;
+    private static volatile float tapSnapshotAspect = -1;
+    private static volatile float tapSnapshotTapYFrac = -1;
+    private static volatile int[] tapSnapshotFrame;
+    private static volatile int tapSnapshotFrameW, tapSnapshotFrameH;
+    private static volatile int[] tapSnapshotFrame2;
+    private static volatile int tapCodecW, tapCodecH;
+    private static volatile String tapBoundUrl;
+    private static volatile String frozenBoundUrl;
+    private static volatile String surfaceBoundUrl;
+    // Deterministic player-pipeline binding: extractor URL on a
+    // thread + MediaCodec.configure(surface) on the same thread
+    // binds that Surface to that media; MediaPlayer likewise.
+    // Surface(SurfaceTexture) construction maps codec surfaces
+    // back to TextureViews.
+    private static final java.util.Map<Long, Capture> extractorByThread =
+            new java.util.HashMap<Long, Capture>();
+    private static final java.util.Map<Integer, String> surfaceUrl =
+            new java.util.HashMap<Integer, String>();
+    private static final java.util.Map<Integer, Integer> surfaceToTexture =
+            new java.util.HashMap<Integer, Integer>();
+    // Codec-configure dims per Surface (1.4): FB's player
+    // bypasses MediaExtractor (playerBound=false in diag), but
+    // MediaCodec.configure still reveals the exact rendition
+    // size bound to the target surface.
+    private static final java.util.Map<Integer, int[]> surfaceCodec =
+            new java.util.HashMap<Integer, int[]>();
+    private static final java.util.WeakHashMap<Object, String>
+            mediaPlayerUrl = new java.util.WeakHashMap<Object, String>();
     private static volatile float lastTapX = -1, lastTapY = -1;
     private static volatile long lastTapAt;
     private static volatile long frozenAgeMs = -1;
@@ -80,11 +119,17 @@ public final class FacebookHook {
             new java.util.concurrent.atomic.AtomicBoolean(false);
     private static final class SaveJob {
         List<String> urls; boolean video;
-        long[] ages; int[] hits; float aspect; float tapYFrac;
-        SaveJob(List<String> u, boolean v, long[] a, int[] hi,
-                float asp, float ty) {
-            urls = u; video = v; ages = a; hits = hi;
+        long[] ages; int[] hits; long[] spans; float aspect; float tapYFrac;
+        int[] frame; int frameW, frameH; String boundUrl;
+        int[] frame2; int codecW, codecH;
+        SaveJob(List<String> u, boolean v, long[] a, int[] hi, long[] sp,
+                float asp, float ty, int[] fr, int fw, int fh,
+                String bound) {
+            urls = u; video = v; ages = a; hits = hi; spans = sp;
             aspect = asp; tapYFrac = ty;
+            frame = fr; frameW = fw; frameH = fh; boundUrl = bound;
+            frame2 = frozenFrame2;
+            codecW = frozenCodecW; codecH = frozenCodecH;
         }
     }
     private static final java.util.ArrayDeque<SaveJob> SAVE_QUEUE =
@@ -97,7 +142,7 @@ public final class FacebookHook {
     public static void init(XC_LoadPackage.LoadPackageParam lpparam) {
         if (!FB_PKG.equals(lpparam.packageName)) return;
         if (!lpparam.packageName.equals(lpparam.processName)) return;
-        log("init facebook 1.5-test11 save");
+        log("init facebook 1.4 save");
         FacebookSave.Diag = new FacebookSave.Diag() {
             public void log(String line) { diag(line); }
         };
@@ -105,6 +150,7 @@ public final class FacebookHook {
             public void note(String text) { progressNote(text); }
         };
         hookNetwork();
+        hookPlayerPipeline();
         hookTap();
         hookSheetText();
         // Ads later (Zen): sweep not started in test2.
@@ -147,11 +193,11 @@ public final class FacebookHook {
                         .getPackageInfo(FB_PKG, 0);
                 fb = pi.versionName + " (" + pi.versionCode + ")";
             }
-            diag("diag file init: hook loaded 1.5-test11 facebook=" + fb
+            diag("diag file init: hook loaded 1.4 facebook=" + fb
                     + ", Download/ZenFacebookDiag.txt");
             // Dex discovery not started in test2 (lag risk).
         } catch (Throwable t) {
-            diag("diag file init: hook loaded 1.5-test11 facebook=? err=" + t);
+            diag("diag file init: hook loaded 1.4 facebook=? err=" + t);
         }
     }
 
@@ -265,6 +311,300 @@ public final class FacebookHook {
         } catch (Throwable ignored) {}
     }
 
+
+    private static void bindSurface(Object surface, String url,
+            String via) {
+        if (surface == null || url == null) return;
+        synchronized (surfaceUrl) {
+            surfaceUrl.put(System.identityHashCode(surface), url);
+            if (surfaceUrl.size() > 64) surfaceUrl.clear();
+        }
+        diag("player bind via=" + via + " surface="
+                + System.identityHashCode(surface));
+    }
+    private static void hookPlayerPipeline() {
+        int installed = 0;
+        try {
+            XposedHelpers.findAndHookMethod(
+                    android.media.MediaExtractor.class, "setDataSource",
+                    String.class, new XC_MethodHook() {
+                        @Override protected void beforeHookedMethod(
+                                MethodHookParam param) {
+                            try {
+                                String u = (String) param.args[0];
+                                if (u != null && u.contains("fbcdn")) {
+                                    synchronized (extractorByThread) {
+                                        extractorByThread.put(
+                                                Thread.currentThread()
+                                                        .getId(),
+                                                new Capture(u,
+                                                        System.currentTimeMillis(),
+                                                        "extractor"));
+                                    }
+                                    recordNetUrl(u, "MediaExtractor");
+                                }
+                            } catch (Throwable ignored) {}
+                        }
+                    });
+            installed++;
+        } catch (Throwable t) { diag("extractor hook failed: " + t); }
+        try {
+            XposedHelpers.findAndHookMethod(
+                    android.media.MediaCodec.class, "configure",
+                    android.media.MediaFormat.class,
+                    android.view.Surface.class,
+                    android.media.MediaCrypto.class, int.class,
+                    new XC_MethodHook() {
+                        @Override protected void beforeHookedMethod(
+                                MethodHookParam param) {
+                            try {
+                                android.media.MediaFormat f =
+                                        (android.media.MediaFormat)
+                                                param.args[0];
+                                Object surface = param.args[1];
+                                String mime = f == null ? null
+                                        : f.getString(
+                                                android.media.MediaFormat
+                                                        .KEY_MIME);
+                                if (surface == null || mime == null
+                                        || !mime.startsWith("video/")) {
+                                    return;
+                                }
+                                try {
+                                    int cw = f.getInteger(
+                                            android.media.MediaFormat
+                                                    .KEY_WIDTH);
+                                    int ch = f.getInteger(
+                                            android.media.MediaFormat
+                                                    .KEY_HEIGHT);
+                                    synchronized (surfaceCodec) {
+                                        surfaceCodec.put(
+                                                System.identityHashCode(
+                                                        surface),
+                                                new int[]{cw, ch});
+                                        if (surfaceCodec.size() > 64) {
+                                            surfaceCodec.clear();
+                                        }
+                                    }
+                                } catch (Throwable ignored) {}
+                                Capture c;
+                                synchronized (extractorByThread) {
+                                    c = extractorByThread.get(
+                                            Thread.currentThread()
+                                                    .getId());
+                                }
+                                if (c != null && System.currentTimeMillis()
+                                        - c.at < 5000) {
+                                    bindSurface(surface, c.url,
+                                            "codec+extractor");
+                                }
+                            } catch (Throwable ignored) {}
+                        }
+                    });
+            installed++;
+        } catch (Throwable t) { diag("codec hook failed: " + t); }
+        try {
+            XposedBridge.hookAllConstructors(
+                    android.view.Surface.class, new XC_MethodHook() {
+                        @Override protected void afterHookedMethod(
+                                MethodHookParam param) {
+                            try {
+                                if (param.args.length == 1
+                                        && param.args[0] instanceof
+                                                android.graphics
+                                                        .SurfaceTexture) {
+                                    synchronized (surfaceToTexture) {
+                                        surfaceToTexture.put(
+                                                System.identityHashCode(
+                                                        param.thisObject),
+                                                System.identityHashCode(
+                                                        param.args[0]));
+                                        if (surfaceToTexture.size() > 64) {
+                                            surfaceToTexture.clear();
+                                        }
+                                    }
+                                }
+                            } catch (Throwable ignored) {}
+                        }
+                    });
+            installed++;
+        } catch (Throwable t) { diag("surface ctor hook failed: " + t); }
+        try {
+            XposedHelpers.findAndHookMethod(
+                    android.media.MediaPlayer.class, "setDataSource",
+                    String.class, new XC_MethodHook() {
+                        @Override protected void beforeHookedMethod(
+                                MethodHookParam param) {
+                            try {
+                                String u = (String) param.args[0];
+                                if (u != null && u.contains("fbcdn")) {
+                                    synchronized (mediaPlayerUrl) {
+                                        mediaPlayerUrl.put(
+                                                param.thisObject, u);
+                                    }
+                                    recordNetUrl(u, "MediaPlayer");
+                                }
+                            } catch (Throwable ignored) {}
+                        }
+                    });
+            XposedHelpers.findAndHookMethod(
+                    android.media.MediaPlayer.class, "setSurface",
+                    android.view.Surface.class, new XC_MethodHook() {
+                        @Override protected void beforeHookedMethod(
+                                MethodHookParam param) {
+                            try {
+                                String u;
+                                synchronized (mediaPlayerUrl) {
+                                    u = mediaPlayerUrl.get(
+                                            param.thisObject);
+                                }
+                                bindSurface(param.args[0], u,
+                                        "mediaplayer");
+                            } catch (Throwable ignored) {}
+                        }
+                    });
+            installed++;
+        } catch (Throwable t) { diag("mediaplayer hook failed: " + t); }
+        try {
+            XposedHelpers.findAndHookMethod(
+                    android.media.MediaExtractor.class, "setDataSource",
+                    Context.class, android.net.Uri.class,
+                    java.util.Map.class, new XC_MethodHook() {
+                        @Override protected void beforeHookedMethod(
+                                MethodHookParam param) {
+                            try {
+                                Object u = param.args[1];
+                                if (u != null && u.toString()
+                                        .contains("fbcdn")) {
+                                    synchronized (extractorByThread) {
+                                        extractorByThread.put(
+                                                Thread.currentThread()
+                                                        .getId(),
+                                                new Capture(u.toString(),
+                                                        System.currentTimeMillis(),
+                                                        "extractor-uri"));
+                                    }
+                                    recordNetUrl(u.toString(),
+                                            "MediaExtractorUri");
+                                }
+                            } catch (Throwable ignored) {}
+                        }
+                    });
+            XposedHelpers.findAndHookMethod(
+                    android.media.MediaPlayer.class, "setDataSource",
+                    Context.class, android.net.Uri.class,
+                    new XC_MethodHook() {
+                        @Override protected void beforeHookedMethod(
+                                MethodHookParam param) {
+                            try {
+                                Object u = param.args[1];
+                                if (u != null && u.toString()
+                                        .contains("fbcdn")) {
+                                    synchronized (mediaPlayerUrl) {
+                                        mediaPlayerUrl.put(
+                                                param.thisObject,
+                                                u.toString());
+                                    }
+                                    recordNetUrl(u.toString(),
+                                            "MediaPlayerUri");
+                                }
+                            } catch (Throwable ignored) {}
+                        }
+                    });
+            XposedHelpers.findAndHookMethod(
+                    android.media.MediaPlayer.class, "setDisplay",
+                    android.view.SurfaceHolder.class,
+                    new XC_MethodHook() {
+                        @Override protected void beforeHookedMethod(
+                                MethodHookParam param) {
+                            try {
+                                String u;
+                                synchronized (mediaPlayerUrl) {
+                                    u = mediaPlayerUrl.get(
+                                            param.thisObject);
+                                }
+                                android.view.SurfaceHolder h =
+                                        (android.view.SurfaceHolder)
+                                                param.args[0];
+                                if (h != null) {
+                                    bindSurface(h.getSurface(), u,
+                                            "mediaplayer-display");
+                                }
+                            } catch (Throwable ignored) {}
+                        }
+                    });
+            installed++;
+        } catch (Throwable t) { diag("player uri hooks failed: " + t); }
+        diag("player pipeline hooks installed=" + installed);
+    }
+    private static String boundUrlForView(View v) {
+        try {
+            Integer key = null;
+            if (v instanceof SurfaceView) {
+                android.view.Surface sf =
+                        ((SurfaceView) v).getHolder().getSurface();
+                if (sf != null) key = System.identityHashCode(sf);
+            } else if (v instanceof TextureView) {
+                android.graphics.SurfaceTexture st =
+                        ((TextureView) v).getSurfaceTexture();
+                if (st != null) {
+                    int stKey = System.identityHashCode(st);
+                    synchronized (surfaceUrl) {
+                        for (java.util.Map.Entry<Integer, String> e
+                                : surfaceUrl.entrySet()) {
+                            Integer mapped;
+                            synchronized (surfaceToTexture) {
+                                mapped = surfaceToTexture.get(e.getKey());
+                            }
+                            if (mapped != null && mapped == stKey) {
+                                return e.getValue();
+                            }
+                        }
+                    }
+                }
+            }
+            if (key != null) {
+                synchronized (surfaceUrl) {
+                    return surfaceUrl.get(key);
+                }
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static int[] boundDimsForView(View v) {
+        try {
+            java.util.List<Integer> keys =
+                    new java.util.ArrayList<Integer>();
+            if (v instanceof SurfaceView) {
+                android.view.Surface sf =
+                        ((SurfaceView) v).getHolder().getSurface();
+                if (sf != null) keys.add(System.identityHashCode(sf));
+            } else if (v instanceof TextureView) {
+                android.graphics.SurfaceTexture st =
+                        ((TextureView) v).getSurfaceTexture();
+                if (st != null) {
+                    int stKey = System.identityHashCode(st);
+                    synchronized (surfaceToTexture) {
+                        for (java.util.Map.Entry<Integer, Integer> e
+                                : surfaceToTexture.entrySet()) {
+                            if (e.getValue() == stKey) {
+                                keys.add(e.getKey());
+                            }
+                        }
+                    }
+                }
+            }
+            synchronized (surfaceCodec) {
+                for (Integer k : keys) {
+                    int[] d = surfaceCodec.get(k);
+                    if (d != null) return d;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
     // Freeze the latest capture cluster strictly before the sheet
     // was seen (cutoff backdated by the poll interval so sheet-time
     // preload of the next video can never enter). Refuse stale or
@@ -283,11 +623,51 @@ public final class FacebookHook {
                                     lastTapX = e.getRawX();
                                     lastTapY = e.getRawY();
                                     lastTapAt = System.currentTimeMillis();
+                                    snapshotAtTap(lastTapAt);
                                 }
                             } catch (Throwable ignored) {}
                         }
                     });
         } catch (Throwable t) { diag("tap hook failed: " + t); }
+    }
+
+    // Freeze capture history + target surface + a small frame of
+    // the tapped post's video at menu-tap time. Only right-side
+    // taps (post ... / share area) snapshot; sheet freeze reuses
+    // it when the sheet follows within 3s.
+    private static void snapshotAtTap(long tapAt) {
+        try {
+            View decor = lastActivity == null ? null
+                    : lastActivity.getWindow().getDecorView();
+            if (decor == null || decor.getWidth() <= 0) return;
+            if (lastTapX < decor.getWidth() * 0.55f) return;
+            List<Capture> copy = new ArrayList<Capture>();
+            synchronized (captureHistory) {
+                for (Capture c : captureHistory) {
+                    Capture n = new Capture(c.url, c.at, c.layer);
+                    n.firstAt = c.firstAt; n.hits = c.hits;
+                    copy.add(n);
+                }
+            }
+            tapSnapshot = copy;
+            tapSnapshotAt = tapAt;
+            tapSnapshotFrame = null;
+            tapSnapshotFrame2 = null;
+            tapCodecW = 0; tapCodecH = 0;
+            tapBoundUrl = null;
+            tapSnapshotFrameW = 0; tapSnapshotFrameH = 0;
+            float[] surf = targetSurface(tapAt, true);
+            tapSnapshotAspect = surf[0];
+            tapSnapshotTapYFrac = surf[1];
+            diag("tap snapshot urls=" + copy.size()
+                    + " aspect=" + tapSnapshotAspect
+                    + " frame=" + (tapSnapshotFrame == null ? 0
+                            : tapSnapshotFrame.length)
+                    + " playerBound=" + (tapBoundUrl != null)
+                    + " codec=" + tapCodecW + "x" + tapCodecH);
+        } catch (Throwable t) {
+            diag("tap snapshot failed: " + t);
+        }
     }
 
     // Visible video surfaces in the activity decor (sheet excluded
@@ -297,6 +677,10 @@ public final class FacebookHook {
     // the largest visible surface. Returns {aspect, tapYFrac} and
     // logs every surface for diag.
     private static float[] targetSurface(long sheetScanAt) {
+        return targetSurface(sheetScanAt, false);
+    }
+    private static float[] targetSurface(long sheetScanAt,
+            boolean captureFrame) {
         float aspect = -1, tapYFrac = -1;
         try {
             View decor = lastActivity == null ? null
@@ -305,15 +689,18 @@ public final class FacebookHook {
                 return new float[]{-1, -1};
             }
             List<int[]> rects = new ArrayList<int[]>();
-            collectSurfaces(decor, rects, new int[]{6000});
+            List<View> surfViews = new ArrayList<View>();
+            collectSurfaces(decor, rects, surfViews, new int[]{6000});
             boolean tapFresh = lastTapAt > 0
                     && sheetScanAt - lastTapAt < 4000
                     && lastTapX > decor.getWidth() * 0.55f;
             if (tapFresh) tapYFrac = lastTapY / decor.getHeight();
             int[] best = null;
+            View bestView = null;
             long bestScore = Long.MIN_VALUE;
             StringBuilder sb = new StringBuilder();
-            for (int[] r : rects) {
+            for (int ri = 0; ri < rects.size(); ri++) {
+                int[] r = rects.get(ri);
                 int w = r[2] - r[0], hh = r[3] - r[1];
                 int visH = Math.min(r[3], decor.getHeight())
                         - Math.max(r[1], 0);
@@ -329,13 +716,38 @@ public final class FacebookHook {
                     if (r[3] < lastTapY) score -= 10000000L;
                     else score -= (long) Math.abs(r[1] - lastTapY) * 10;
                 }
-                if (score > bestScore) { bestScore = score; best = r; }
+                if (score > bestScore) {
+                    bestScore = score; best = r;
+                    bestView = ri < surfViews.size()
+                            ? surfViews.get(ri) : null;
+                }
             }
             if (best != null) {
                 aspect = (float) (best[2] - best[0])
                         / Math.max(1, best[3] - best[1]);
             }
+            if (bestView != null) {
+                surfaceBoundUrl = boundUrlForView(bestView);
+                if (captureFrame) {
+                    tapBoundUrl = surfaceBoundUrl;
+                    int[] dims = boundDimsForView(bestView);
+                    if (dims != null) {
+                        tapCodecW = dims[0]; tapCodecH = dims[1];
+                    }
+                    captureSurfaceFrame(bestView, false);
+                    final View fv = bestView;
+                    new Handler(Looper.getMainLooper()).postDelayed(
+                            new Runnable() {
+                                public void run() {
+                                    captureSurfaceFrame(fv, true);
+                                }
+                            }, 700);
+                    logPostContainer(bestView);
+                }
+            }
             diag("target surface tapFresh=" + tapFresh
+                    + " view=" + (bestView == null ? "none"
+                            : bestView.getClass().getSimpleName())
                     + " tapY=" + (int) lastTapY
                     + " aspect=" + aspect + " surfaces=" + sb);
         } catch (Throwable t) {
@@ -343,8 +755,37 @@ public final class FacebookHook {
         }
         return new float[]{aspect, tapYFrac};
     }
+    // Diag evidence: view hierarchy of the tapped post (parent
+    // chain + container texts) so binding can be tightened from
+    // facts, not guesses.
+    private static void logPostContainer(View surface) {
+        try {
+            StringBuilder chain = new StringBuilder();
+            View row = surface;
+            View cur = surface;
+            for (int i = 0; i < 10 && cur != null; i++) {
+                if (chain.length() > 0) chain.append('>');
+                chain.append(cur.getClass().getSimpleName());
+                if (cur.getParent() instanceof View) {
+                    View par = (View) cur.getParent();
+                    if (par.getClass().getName()
+                            .contains("RecyclerView")) {
+                        row = cur;
+                        break;
+                    }
+                    cur = par;
+                } else break;
+            }
+            String texts = collectTexts(row, new int[]{250});
+            if (texts.length() > 300) texts = texts.substring(0, 300);
+            diag("post container chain=" + chain
+                    + " texts=" + texts);
+        } catch (Throwable t) {
+            diag("post container failed: " + t);
+        }
+    }
     private static void collectSurfaces(View v, List<int[]> out,
-            int[] budget) {
+            List<View> views, int[] budget) {
         if (v == null || budget[0] <= 0) return;
         budget[0]--;
         if ((v instanceof SurfaceView || v instanceof TextureView)
@@ -355,27 +796,100 @@ public final class FacebookHook {
             v.getLocationInWindow(loc);
             out.add(new int[]{loc[0], loc[1],
                     loc[0] + v.getWidth(), loc[1] + v.getHeight()});
+            views.add(v);
         }
         if (v instanceof ViewGroup) {
             ViewGroup g = (ViewGroup) v;
             for (int i = 0; i < g.getChildCount(); i++) {
-                collectSurfaces(g.getChildAt(i), out, budget);
+                collectSurfaces(g.getChildAt(i), out, views, budget);
             }
         }
     }
 
+    // Small frame of the target surface for internal frame-match
+    // tie-breaking in Save (no user replay needed). TextureView
+    // is synchronous; SurfaceView uses PixelCopy (API 26+).
+    private static void captureSurfaceFrame(final View v,
+            final boolean second) {
+        try {
+            if (v instanceof TextureView) {
+                android.graphics.Bitmap b =
+                        ((TextureView) v).getBitmap(96, 96);
+                storeTapFrame(b, second);
+                return;
+            }
+            if (v instanceof SurfaceView
+                    && android.os.Build.VERSION.SDK_INT >= 26) {
+                int w = Math.max(16, v.getWidth() / 16);
+                int h = Math.max(16, v.getHeight() / 16);
+                final android.graphics.Bitmap b =
+                        android.graphics.Bitmap.createBitmap(w, h,
+                                android.graphics.Bitmap.Config.ARGB_8888);
+                android.view.PixelCopy.request((SurfaceView) v, b,
+                        new android.view.PixelCopy
+                                .OnPixelCopyFinishedListener() {
+                            public void onPixelCopyFinished(int result) {
+                                if (result == android.view.PixelCopy
+                                        .SUCCESS) {
+                                    storeTapFrame(b, second);
+                                }
+                            }
+                        }, new Handler(Looper.getMainLooper()));
+            }
+        } catch (Throwable t) {
+            diag("surface frame failed: " + t);
+        }
+    }
+    private static void storeTapFrame(android.graphics.Bitmap b,
+            boolean second) {
+        try {
+            if (b == null || b.getWidth() <= 0) return;
+            android.graphics.Bitmap small =
+                    android.graphics.Bitmap.createScaledBitmap(
+                            b, 96, 96, true);
+            int[] px = new int[96 * 96];
+            small.getPixels(px, 0, 96, 0, 0, 96, 96);
+            if (second) {
+                tapSnapshotFrame2 = px;
+            } else {
+                tapSnapshotFrame = px;
+                tapSnapshotFrameW = 96; tapSnapshotFrameH = 96;
+            }
+        } catch (Throwable ignored) {}
+    }
+
     private static void freezeCapture(long sheetScanAt) {
-        long cutoff = sheetScanAt - 400;
+        // Prefer the menu-tap snapshot: it predates the sheet, so
+        // menu-open preload cannot pollute the cluster.
+        boolean useTap = tapSnapshot != null && tapSnapshotAt > 0
+                && sheetScanAt - tapSnapshotAt >= 0
+                && sheetScanAt - tapSnapshotAt < 3000;
+        long cutoff = useTap ? tapSnapshotAt : sheetScanAt - 400;
+        List<Capture> source = useTap ? tapSnapshot : null;
         List<Capture> cluster = new ArrayList<Capture>();
         long latest = -1;
-        synchronized (captureHistory) {
-            for (Capture c : captureHistory) {
+        if (source != null) {
+            for (Capture c : source) {
                 if (c.at <= cutoff && c.at > latest) latest = c.at;
             }
             if (latest > 0) {
-                for (Capture c : captureHistory) {
+                for (Capture c : source) {
                     if (c.at <= cutoff && c.at >= latest - CLUSTER_MS) {
                         cluster.add(c);
+                    }
+                }
+            }
+        } else {
+            synchronized (captureHistory) {
+                for (Capture c : captureHistory) {
+                    if (c.at <= cutoff && c.at > latest) latest = c.at;
+                }
+                if (latest > 0) {
+                    for (Capture c : captureHistory) {
+                        if (c.at <= cutoff
+                                && c.at >= latest - CLUSTER_MS) {
+                            cluster.add(c);
+                        }
                     }
                 }
             }
@@ -392,23 +906,40 @@ public final class FacebookHook {
         List<String> urls = new ArrayList<String>();
         long[] ages = new long[cluster.size()];
         int[] hits = new int[cluster.size()];
+        long[] spans = new long[cluster.size()];
         int maxHits = 0;
         for (int i = 0; i < cluster.size(); i++) {
             Capture c = cluster.get(i);
             urls.add(c.url);
             ages[i] = Math.max(0, cutoff - c.at);
             hits[i] = c.hits;
+            spans[i] = Math.max(0, c.at - c.firstAt);
             if (c.hits > maxHits) maxHits = c.hits;
         }
         frozenUrls = urls;
         frozenAges = ages;
         frozenHits = hits;
-        float[] surf = targetSurface(sheetScanAt);
-        frozenAspect = surf[0];
-        frozenTapYFrac = surf[1];
+        frozenSpans = spans;
+        if (useTap) {
+            frozenAspect = tapSnapshotAspect;
+            frozenTapYFrac = tapSnapshotTapYFrac;
+            frozenFrame = tapSnapshotFrame;
+            frozenFrame2 = tapSnapshotFrame2;
+            frozenCodecW = tapCodecW; frozenCodecH = tapCodecH;
+            frozenBoundUrl = tapBoundUrl;
+            frozenFrameW = tapSnapshotFrameW;
+            frozenFrameH = tapSnapshotFrameH;
+        } else {
+            float[] surf = targetSurface(sheetScanAt);
+            frozenAspect = surf[0];
+            frozenTapYFrac = surf[1];
+            frozenFrame = null; frozenFrameW = 0; frozenFrameH = 0;
+            frozenFrame2 = null; frozenCodecW = 0; frozenCodecH = 0;
+            frozenBoundUrl = surfaceBoundUrl;
+        }
         frozenAt = System.currentTimeMillis();
         frozenAgeMs = latest > 0 ? cutoff - latest : -1;
-        diag("capture frozen urls=" + urls.size()
+        diag("capture frozen tapBound=" + useTap + " urls=" + urls.size()
                 + " ageMs=" + frozenAgeMs
                 + " maxHits=" + maxHits
                 + " aspect=" + frozenAspect
@@ -1138,7 +1669,7 @@ public final class FacebookHook {
         if (urls == null || urls.isEmpty() || age < 0
                 || age > FREEZE_MAX_AGE_MS) {
             diag("click refused stale/unknown capture ageMs=" + age);
-            progressNote("Zen：没抓到当前视频，先播放几秒再保存");
+            progressNote("Zen：没抓到当前视频，已停止避免下错");
             hideProgressDelayed();
             return;
         }
@@ -1151,7 +1682,9 @@ public final class FacebookHook {
         lastClickKey = key;
         lastClickAt = now;
         enqueueSave(new SaveJob(new ArrayList<String>(urls), video,
-                frozenAges, frozenHits, frozenAspect, frozenTapYFrac));
+                frozenAges, frozenHits, frozenSpans, frozenAspect,
+                frozenTapYFrac, frozenFrame, frozenFrameW, frozenFrameH,
+                frozenBoundUrl));
     }
 
     private static void enqueueSave(SaveJob job) {
@@ -1189,7 +1722,10 @@ public final class FacebookHook {
                         + "中…");
                 try {
                     FacebookSave.save(appContext(), job.urls, job.ages,
-                        job.hits, job.aspect, job.tapYFrac, job.video);
+                        job.hits, job.spans, job.aspect, job.tapYFrac,
+                        job.frame, job.frameW, job.frameH,
+                        job.boundUrl, job.frame2,
+                        job.codecW, job.codecH, job.video);
                     progressNote("Zen：" + (job.video ? "视频" : "音频")
                             + "已保存 ✓");
                     toast(job.video

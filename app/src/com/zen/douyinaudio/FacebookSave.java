@@ -42,7 +42,7 @@ import java.util.Locale;
 import org.xmlpull.v1.XmlPullParser;
 import org.xmlpull.v1.XmlPullParserFactory;
 
-// Facebook save pipeline (1.5-test2), clean-room own code reusing
+// Facebook save pipeline (1.5-test4), clean-room own code reusing
 // this module's own verified Instagram pipeline patterns: DASH
 // split-rendition mux (AVC first), progressive fallback, adaptive
 // loudness (shared Loudness, 0.89 ceiling, never skip, original
@@ -67,8 +67,15 @@ final class FacebookSave {
     private static List<String> currentUrls;
     private static long[] currentAges;
     private static int[] currentHits;
+    private static long[] currentSpans;
     private static float targetAspect = -1;
     private static float targetTapYFrac = -1;
+    private static int[] targetFrame;
+    private static int targetFrameW, targetFrameH;
+    private static int[] targetFrame2;
+    private static int boundCodecW, boundCodecH;
+    private static String boundIdentity;
+    private static volatile boolean efgKeysLogged;
     private static List<String> lastVideoUrls;
     private static long lastVideoDur = -1;
     private static String lastVideoIdentity;
@@ -82,8 +89,31 @@ final class FacebookSave {
                     if (eq > 0 && "efg".equals(pair.substring(0, eq))) {
                         String json = decodeEfg(pair.substring(eq + 1));
                         if (json == null) continue;
+                        if (!efgKeysLogged) {
+                            efgKeysLogged = true;
+                            java.util.regex.Matcher km =
+                                    java.util.regex.Pattern
+                                    .compile("\"([a-zA-Z0-9_]+)\"\\s*:")
+                                    .matcher(json);
+                            StringBuilder kb = new StringBuilder();
+                            while (km.find()) {
+                                if (kb.length() > 0) kb.append(',');
+                                kb.append(km.group(1));
+                            }
+                            Diag.log("efg keys=" + kb);
+                        }
+                        // 1.5-test5: efg keys (diag 06:28) carry
+                        // video_id + xpv_asset_id. Group strictly
+                        // by video_id wherever it sits in the JSON
+                        // (old leftmost alternation could bind a
+                        // different id field first); xpv_asset_id
+                        // is the fallback namespace, legacy last.
+                        String vid = efgField(json, "video_id");
+                        if (vid != null) return "vid:" + vid;
+                        String asset = efgField(json, "xpv_asset_id");
+                        if (asset != null) return "asset:" + asset;
                         java.util.regex.Matcher m = java.util.regex.Pattern
-                                .compile("\"(?:video_id|media_id|asset_id|id)\"\\s*:\\s*\"?(\\d{5,})")
+                                .compile("\"(?:media_id|asset_id|content_id|fbid|id)\"\\s*:\\s*\"?(\\d{5,})")
                                 .matcher(json);
                         if (m.find()) return "id:" + m.group(1);
                     }
@@ -98,6 +128,13 @@ final class FacebookSave {
         } catch (Throwable t) {
             return "file:unknown";
         }
+    }
+
+    private static String efgField(String json, String key) {
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("\"" + key + "\"\\s*:\\s*\"?(\\d{5,})")
+                .matcher(json);
+        return m.find() ? m.group(1) : null;
     }
 
     // efg may be url-safe base64 without padding; DEFAULT decode
@@ -203,7 +240,7 @@ final class FacebookSave {
     static final class Cand {
         String url, identity, codecV, codecA;
         long size = -1, dur = -1, movieTimescale = -1;
-        long ageMs = -1;
+        long ageMs = -1, spanMs = 0;
         int width, height, order, hits = 1;
         boolean hasV, hasA, probed, rangeOk;
         long area() { return (long) width * height; }
@@ -565,8 +602,14 @@ final class FacebookSave {
                 + " vp=" + vp + " unkV=" + unkV + " audioOnly=" + audio;
     }
     private static void deepProbe(List<Cand> cands) {
+        deepProbe(cands, null);
+    }
+    private static void deepProbe(List<Cand> cands,
+            String onlyIdentity) {
         final List<Cand> todo = new ArrayList<Cand>();
         for (Cand c : cands) {
+            if (onlyIdentity != null
+                    && !onlyIdentity.equals(c.identity)) continue;
             if (!c.probed || c.codecV == null) todo.add(c);
         }
         if (todo.isEmpty()) return;
@@ -747,8 +790,10 @@ final class FacebookSave {
 
     // Entry: frozen candidate URLs (one capture cluster only).
     static void save(Context ctx, List<String> urls, long[] ages,
-            int[] hits, float aspect, float tapYFrac, boolean video)
-            throws Exception {
+            int[] hits, long[] spans, float aspect, float tapYFrac,
+            int[] frame, int frameW, int frameH, String boundUrl,
+            int[] frame2, int codecW, int codecH,
+            boolean video) throws Exception {
         if (ctx == null) throw new Exception("no app context");
         if (urls == null || urls.isEmpty()) {
             throw new Exception("no captured media");
@@ -756,9 +801,23 @@ final class FacebookSave {
         currentUrls = new ArrayList<String>(urls);
         currentAges = ages;
         currentHits = hits;
+        currentSpans = spans;
         targetAspect = aspect;
         targetTapYFrac = tapYFrac;
+        targetFrame = frame; targetFrameW = frameW;
+        targetFrameH = frameH;
+        targetFrame2 = frame2;
+        boundCodecW = codecW; boundCodecH = codecH;
+        if (codecW > 0) {
+            Diag.log("codec-bound dims=" + codecW + "x" + codecH);
+        }
+        boundIdentity = boundUrl == null ? null : identityOf(boundUrl);
+        if (boundIdentity != null) {
+            Diag.log("player-bound identity="
+                    + identityTag(boundIdentity));
+        }
         beginProgress();
+        DashSelection dashTranscodeSel = null;
         // DASH manifest URL first when present: split renditions
         // carry best quality; progressive may be video-only.
         // Newest manifest first: urls are oldest->newest capture
@@ -772,6 +831,23 @@ final class FacebookSave {
                     if (xml != null && xml.contains("<MPD")) {
                         DashSelection sel = parseDash(xml);
                         if (video && sel.video != null && sel.audio != null) {
+                            boolean dashMuxable = false;
+                            for (DashRep r : sel.videos) {
+                                if (codecRank(r) <= 1) {
+                                    dashMuxable = true; break;
+                                }
+                            }
+                            if (!dashMuxable) {
+                                // AV1-only manifest: progressive
+                                // same-video AVC/HEVC may exist;
+                                // transcode is last resort only.
+                                if (dashTranscodeSel == null) {
+                                    dashTranscodeSel = sel;
+                                }
+                                Diag.log("dash av1-only, "
+                                        + "try progressive muxable first");
+                                continue;
+                            }
                             saveDashVideo(ctx, sel);
                             Diag.log("saved video=true via dash-manifest");
                             return;
@@ -787,7 +863,18 @@ final class FacebookSave {
                 }
             }
         }
-        saveCandidates(ctx, urls, video);
+        try {
+            saveCandidates(ctx, urls, video);
+        } catch (Exception e) {
+            if (video && dashTranscodeSel != null) {
+                Diag.log("progressive failed, dash transcode "
+                        + "last resort: " + e);
+                saveDashVideo(ctx, dashTranscodeSel);
+                Diag.log("saved video=true via dash-transcode");
+                return;
+            }
+            throw e;
+        }
     }
 
     private static String downloadText(String url) throws Exception {
@@ -830,15 +917,15 @@ final class FacebookSave {
     }
     private static boolean sameGroup(Cand target, Cand c) {
         if (target == c || target.url.equals(c.url)) return true;
-        boolean tId = target.identity != null
-                && target.identity.startsWith("id:");
-        boolean cId = c.identity != null
-                && c.identity.startsWith("id:");
+        boolean tId = isId(target.identity);
+        boolean cId = isId(c.identity);
         if (tId && cId) return target.identity.equals(c.identity);
         return durationsTightMatch(target.dur, c.dur);
     }
     private static boolean isId(String identity) {
-        return identity != null && identity.startsWith("id:");
+        return identity != null && (identity.startsWith("vid:")
+                || identity.startsWith("asset:")
+                || identity.startsWith("id:"));
     }
     // Audio mate must be the SAME media: identical efg id when
     // both sides carry one; a duration-only mate (diag test9:
@@ -868,7 +955,13 @@ final class FacebookSave {
         boolean combined;
         long dur = -1, minAge = Long.MAX_VALUE;
         int maxOrder = -1, maxHits = 0;
-        double score;
+        int candCount = 0, recentCount = 0, sumHits = 0;
+        long maxSpan = 0; int sustainedHits = 0;
+        java.util.Set<String> memberUrls =
+                new java.util.HashSet<String>();
+        double score, recencyScore, aspectScore, sustainedScore;
+        boolean playerBound;
+        boolean codecBound;
     }
     // Score identity groups by menu/post binding signals instead
     // of largest-file-wins (test9 nested share: upper video was
@@ -880,13 +973,43 @@ final class FacebookSave {
                 new java.util.LinkedHashMap<String, Group>();
         int maxOrd = 1;
         for (Cand c : cands) if (c.order > maxOrd) maxOrd = c.order;
+        // Merge non-id renditions of the same media: diag
+        // 06:25 groups dur=30098 and 30099 were one video split
+        // by file identity, diluting score + frame match.
+        // Near-identical duration (<=60ms) + same aspect is a
+        // same-media signal; id groups never merge this way.
+        java.util.Map<Cand, String> mergedKey =
+                new java.util.IdentityHashMap<Cand, String>();
+        for (Cand c : cands) {
+            if (!c.probed || !c.hasV || isId(c.identity)
+                    || c.dur <= 0) continue;
+            String found = null;
+            for (Cand o : cands) {
+                if (o == c || !o.probed || !o.hasV
+                        || isId(o.identity) || o.dur <= 0) continue;
+                if (Math.abs(o.dur - c.dur) <= 60
+                        && mergedKey.containsKey(o)) {
+                    found = mergedKey.get(o);
+                    break;
+                }
+            }
+            mergedKey.put(c, found != null ? found
+                    : "durm:" + c.dur + ":" + c.identity);
+        }
         for (Cand c : cands) {
             if (!c.probed || !c.hasV) continue;
             String key = isId(c.identity) ? c.identity
+                    : (mergedKey.containsKey(c) ? mergedKey.get(c)
                     : "dur:" + (c.dur > 0 ? c.dur / 1000 : -1)
-                            + ":" + c.identity;
+                            + ":" + c.identity);
             Group g = map.get(key);
             if (g == null) { g = new Group(); g.key = key; map.put(key, g); }
+            g.candCount++;
+            g.memberUrls.add(c.url);
+            if (c.spanMs > g.maxSpan) g.maxSpan = c.spanMs;
+            if (c.spanMs >= 1000) g.sustainedHits += c.hits;
+            g.sumHits += Math.max(0, c.hits);
+            if (c.ageMs >= 0 && c.ageMs < 600) g.recentCount++;
             if (c.dur > g.dur) g.dur = c.dur;
             if (c.order > g.maxOrder) g.maxOrder = c.order;
             if (c.hits > g.maxHits) g.maxHits = c.hits;
@@ -897,7 +1020,11 @@ final class FacebookSave {
                     && c.size > g.bestAny.size)) g.bestAny = c;
             if (codecRankStr(c.codecV) < 9
                     && (g.bestMuxable == null
-                    || c.size > g.bestMuxable.size)) g.bestMuxable = c;
+                    || c.area() > g.bestMuxable.area()
+                    || (c.area() == g.bestMuxable.area()
+                    && c.size > g.bestMuxable.size))) {
+                g.bestMuxable = c;
+            }
         }
         List<Group> groups = new ArrayList<Group>(map.values());
         for (Group g : groups) {
@@ -909,6 +1036,12 @@ final class FacebookSave {
                 if (c.probed && c.hasA && !c.hasV
                         && isId(rep.identity)
                         && rep.identity.equals(c.identity)) {
+                    g.candCount++;
+                    g.memberUrls.add(c.url);
+                    if (c.spanMs > g.maxSpan) g.maxSpan = c.spanMs;
+                    if (c.spanMs >= 1000) g.sustainedHits += c.hits;
+                    g.sumHits += Math.max(0, c.hits);
+                    if (c.ageMs >= 0 && c.ageMs < 600) g.recentCount++;
                     if (c.order > g.maxOrder) g.maxOrder = c.order;
                     if (c.hits > g.maxHits) g.maxHits = c.hits;
                     if (c.ageMs >= 0 && c.ageMs < g.minAge) {
@@ -916,20 +1049,74 @@ final class FacebookSave {
                     }
                 }
             }
+            // 1.5-test1: recency/order must dominate stale hits.
+            // Diag 06:13 nested share: fresh group age=138ms
+            // order=89 hits=4 scored 209 vs older age=1234ms
+            // order=85 hits=7 at 210 (both square, aspect tie),
+            // then refused. Playing/current media is captured
+            // at freeze time; hits accumulate for preloads too,
+            // so log-cap hits and decay age exponentially.
+            // 1.5-test4: freshest burst is usually preload of the
+            // NEXT post (06:17 diag: freshest square group won,
+            // wrong video). Actually-playing media re-parses over
+            // time: firstAt->lastAt span + sustained hits, still
+            // recent at freeze. Recency/order are weak tie-breaks.
             double sc = 0;
             if (g.combined || g.audioMate != null) sc += 100;
             if (g.bestMuxable != null) sc += 20;
-            sc += 60.0 * g.maxOrder / maxOrd;
-            sc += Math.min(20, g.maxHits) * 2.0;
-            if (g.minAge != Long.MAX_VALUE) {
-                sc += Math.max(0, 20 - g.minAge / 500.0);
+            double ordFrac = (double) g.maxOrder / maxOrd;
+            sc += 18.0 * ordFrac * ordFrac;
+            sc += 10.0 * Math.log1p(Math.min(40, g.maxHits))
+                    / Math.log1p(40);
+            sc += Math.min(4, g.recentCount * 1.0);
+            sc += Math.min(3, g.candCount * 0.5);
+            g.sustainedScore = 0;
+            if (g.maxSpan >= 1000 && g.minAge < 2500) {
+                g.sustainedScore = 30.0 * Math.min(1.0,
+                        g.maxSpan / 4000.0)
+                        + 15.0 * Math.log1p(Math.min(40,
+                        g.sustainedHits)) / Math.log1p(40);
+            } else if (g.maxSpan < 300 && g.minAge < 600) {
+                g.sustainedScore = -18.0; // preload burst only
             }
+            sc += g.sustainedScore;
+            g.recencyScore = 0;
+            if (g.minAge != Long.MAX_VALUE) {
+                g.recencyScore = 12.0 * Math.exp(-g.minAge / 1500.0);
+                sc += g.recencyScore;
+            }
+            g.aspectScore = 0;
             if (targetAspect > 0 && rep.width > 0 && rep.height > 0) {
                 double asp = (double) rep.width / rep.height;
-                sc += Math.max(0, 15 - 25 * Math.abs(
+                g.aspectScore = Math.max(0, 25 - 40 * Math.abs(
                         Math.log(asp / targetAspect)));
+                sc += g.aspectScore;
             }
-            if (rep.size > 0) sc += Math.min(10, Math.log10(rep.size));
+            if (rep.size > 0) sc += Math.min(6, Math.log10(rep.size));
+            // Deterministic player-pipeline binding (1.5-test4):
+            // MediaExtractor URL bound to the target Surface via
+            // MediaCodec.configure / MediaPlayer.setSurface.
+            if (boundIdentity != null
+                    && boundIdentity.equals(rep.identity)) {
+                sc += 1000;
+                g.playerBound = true;
+            }
+            // Codec-bound rendition size (1.5-test4): group
+            // containing the exact size configured on the target
+            // surface is the playing media's rendition family.
+            if (boundCodecW > 0 && boundCodecH > 0) {
+                for (Cand c : cands) {
+                    if (!g.memberUrls.contains(c.url)) continue;
+                    if ((c.width == boundCodecW
+                            && c.height == boundCodecH)
+                            || (c.width == boundCodecH
+                            && c.height == boundCodecW)) {
+                        sc += 35;
+                        g.codecBound = true;
+                        break;
+                    }
+                }
+            }
             g.score = sc;
         }
         Collections.sort(groups, new Comparator<Group>() {
@@ -940,6 +1127,311 @@ final class FacebookSave {
         });
         return groups;
     }
+
+    // Internal frame-match tie-break (1.5-test4): when scoring
+    // cannot separate nested-share groups, compare a small frame
+    // captured from the tapped post's surface at menu-tap time
+    // against frames from each top group's smallest rendition.
+    // Runs inside the save; the user never replays anything.
+    // Frame features (1.5-test4): spatial colour grid (4x4
+    // cells x 8 colour bins) + 8x8 luma grid + dHash. Plain
+    // global histogram gave .405/.501/.519 in diag 06:25 --
+    // same-palette different posts are inseparable globally;
+    // spatial layout is the discriminating signal. Candidate
+    // frames are tried at many timestamps and several crops
+    // (feed surface centre-crops the rendition).
+    private static final class FrameFeat {
+        double[] grid; double[] luma; long dhash;
+    }
+    private static FrameFeat featOf(int[] px, int w, int h) {
+        FrameFeat f = new FrameFeat();
+        f.grid = new double[4 * 4 * 8];
+        f.luma = new double[64];
+        int[] lumaN = new int[64];
+        if (px == null || w <= 0 || h <= 0) return f;
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                int c = px[y * w + x];
+                int r = (c >> 16) & 0xff, g = (c >> 8) & 0xff;
+                int b = c & 0xff;
+                int cell = (Math.min(3, y * 4 / h) * 4
+                        + Math.min(3, x * 4 / w)) * 8;
+                f.grid[cell + ((r >> 7) << 2) + ((g >> 7) << 1)
+                        + (b >> 7)]++;
+                int lc = Math.min(7, y * 8 / h) * 8
+                        + Math.min(7, x * 8 / w);
+                f.luma[lc] += (r * 299 + g * 587 + b * 114) / 1000.0;
+                lumaN[lc]++;
+            }
+        }
+        double gs = 0;
+        for (double v : f.grid) gs += v;
+        if (gs > 0) {
+            for (int i = 0; i < f.grid.length; i++) f.grid[i] /= gs;
+        }
+        for (int i = 0; i < 64; i++) {
+            f.luma[i] = lumaN[i] > 0 ? f.luma[i] / lumaN[i] / 255.0 : 0;
+        }
+        // dHash on 9x8 luma samples.
+        long dh = 0;
+        for (int y = 0; y < 8; y++) {
+            int prev = -1;
+            for (int x = 0; x < 9; x++) {
+                int sx = Math.min(w - 1, x * w / 9);
+                int sy = Math.min(h - 1, y * h / 8);
+                int c = px[sy * w + sx];
+                int lum = (((c >> 16) & 0xff) * 299
+                        + ((c >> 8) & 0xff) * 587
+                        + (c & 0xff) * 114) / 1000;
+                if (prev >= 0) {
+                    dh = (dh << 1) | (lum > prev ? 1 : 0);
+                }
+                prev = lum;
+            }
+        }
+        f.dhash = dh;
+        return f;
+    }
+    private static double featSim(FrameFeat a, FrameFeat b) {
+        double grid = 0;
+        for (int i = 0; i < a.grid.length; i++) {
+            grid += Math.min(a.grid[i], b.grid[i]);
+        }
+        double ma = 0, mb = 0;
+        for (int i = 0; i < 64; i++) { ma += a.luma[i]; mb += b.luma[i]; }
+        ma /= 64; mb /= 64;
+        double num = 0, da = 0, db = 0;
+        for (int i = 0; i < 64; i++) {
+            num += (a.luma[i] - ma) * (b.luma[i] - mb);
+            da += (a.luma[i] - ma) * (a.luma[i] - ma);
+            db += (b.luma[i] - mb) * (b.luma[i] - mb);
+        }
+        double corr = (da > 0 && db > 0)
+                ? num / Math.sqrt(da * db) : 0;
+        double lumaSim = Math.max(0, (corr + 1) / 2);
+        int hd = Long.bitCount(a.dhash ^ b.dhash);
+        double dhSim = 1.0 - hd / 64.0;
+        return 0.45 * grid + 0.35 * lumaSim + 0.20 * dhSim;
+    }
+    private static int[] bitmapPixels(android.graphics.Bitmap b) {
+        android.graphics.Bitmap sc =
+                android.graphics.Bitmap.createScaledBitmap(
+                        b, 64, 64, true);
+        int[] px = new int[64 * 64];
+        sc.getPixels(px, 0, 64, 0, 0, 64, 64);
+        return px;
+    }
+    private static double frameBitmapSim(
+            java.util.List<FrameFeat> targets,
+            android.graphics.Bitmap b) {
+        int w = b.getWidth(), h = b.getHeight();
+        if (w <= 0 || h <= 0) return -1;
+        // Crop variants: full, centre square, centre 75%,
+        // top square, bottom square (surface crop unknown).
+        int side = Math.min(w, h);
+        int[][] crops = {
+            {0, 0, w, h},
+            {(w - side) / 2, (h - side) / 2, side, side},
+            {(w - side * 3 / 4) / 2, (h - side * 3 / 4) / 2,
+                    side * 3 / 4, side * 3 / 4},
+            {(w - side) / 2, 0, side, side},
+            {(w - side) / 2, h - side, side, side},
+        };
+        double best = -1;
+        for (int[] cr : crops) {
+            if (cr[2] <= 0 || cr[3] <= 0) continue;
+            try {
+                android.graphics.Bitmap cb =
+                        android.graphics.Bitmap.createBitmap(
+                                b, cr[0], cr[1], cr[2], cr[3]);
+                FrameFeat cf = featOf(bitmapPixels(cb), 64, 64);
+                for (FrameFeat tf : targets) {
+                    best = Math.max(best, featSim(tf, cf));
+                }
+            } catch (Throwable ignored) {}
+        }
+        return best;
+    }
+    // 1.5-test5 hard aspect gate: diag 06:28 target surface
+    // aspect=1.0 but two vertical (1080x1920) groups outscored
+    // the square group on sustained hits and frame match was
+    // wasted on them (best vertical sim .561 vs .530, refused).
+    // A group whose every rendition aspect is far from the
+    // tapped surface cannot be that surface's media; exclude it
+    // from frame candidates when any compatible group exists.
+    private static boolean aspectCompatible(Group g,
+            List<Cand> cands) {
+        if (targetAspect <= 0) return true;
+        boolean anyDims = false;
+        for (Cand c : cands) {
+            if (!c.probed || !c.hasV
+                    || !g.memberUrls.contains(c.url)) continue;
+            if (c.width <= 0 || c.height <= 0) continue;
+            anyDims = true;
+            double asp = (double) c.width / c.height;
+            if (Math.abs(Math.log(asp / targetAspect)) <= 0.15) {
+                return true;
+            }
+        }
+        return !anyDims; // unknown dims: cannot gate out
+    }
+
+    private static Group frameMatchGroup(Context ctx,
+            List<Group> groups, List<Cand> cands) {
+        if (targetFrame == null || targetFrame.length == 0) {
+            Diag.log("frame match skipped: no surface frame");
+            return null;
+        }
+        noteOverall(progFloor, "Zen：正在确认当前视频", -1);
+        final java.util.List<FrameFeat> targets =
+                new ArrayList<FrameFeat>();
+        targets.add(featOf(targetFrame, targetFrameW, targetFrameH));
+        if (targetFrame2 != null
+                && targetFrame2.length == targetFrame.length) {
+            targets.add(featOf(targetFrame2,
+                    targetFrameW, targetFrameH));
+        }
+        // Top 5 complete aspect-compatible groups, probed in
+        // parallel (small renditions only); best frame over
+        // many timestamps. Scan past incompatible groups
+        // instead of stopping at the raw top 5.
+        boolean anyCompat = false;
+        for (Group g : groups) {
+            if ((g.combined || g.audioMate != null)
+                    && aspectCompatible(g, cands)) {
+                anyCompat = true; break;
+            }
+        }
+        final List<Group> todo = new ArrayList<Group>();
+        final List<Cand> smalls = new ArrayList<Cand>();
+        int gateSkipped = 0;
+        for (Group g : groups) {
+            if (todo.size() >= 5) break;
+            if (!g.combined && g.audioMate == null) continue;
+            if (anyCompat && !aspectCompatible(g, cands)) {
+                gateSkipped++;
+                continue;
+            }
+            Cand small = null;
+            for (Cand c : cands) {
+                if (!c.probed || !c.hasV
+                        || !g.memberUrls.contains(c.url)) continue;
+                if (c.size <= 0 || c.size > 6L * 1024 * 1024) continue;
+                if (small == null || c.size < small.size) small = c;
+            }
+            if (small == null) continue;
+            todo.add(g); smalls.add(small);
+        }
+        Diag.log("frame aspect gate target=" + targetAspect
+                + " kept=" + todo.size()
+                + " skipped=" + gateSkipped);
+        final double[] sims = new double[todo.size()];
+        final long[] bestAt = new long[todo.size()];
+        java.util.Arrays.fill(sims, -1);
+        java.util.concurrent.ExecutorService pool =
+                java.util.concurrent.Executors.newFixedThreadPool(5);
+        List<java.util.concurrent.Future<?>> futs =
+                new ArrayList<java.util.concurrent.Future<?>>();
+        for (int gi = 0; gi < todo.size(); gi++) {
+            final int idx = gi;
+            final Cand small = smalls.get(gi);
+            futs.add(pool.submit(new Runnable() {
+                public void run() {
+                    File tmp = new File(ctx.getCacheDir(),
+                            "zen_fb_frame_"
+                            + System.currentTimeMillis()
+                            + "_" + idx + ".mp4");
+                    android.media.MediaMetadataRetriever mmr = null;
+                    try {
+                        downloadFast(small, tmp, null);
+                        mmr = new android.media
+                                .MediaMetadataRetriever();
+                        mmr.setDataSource(tmp.getAbsolutePath());
+                        long durMs = small.dur;
+                        try {
+                            String d = mmr.extractMetadata(
+                                    android.media
+                                    .MediaMetadataRetriever
+                                    .METADATA_KEY_DURATION);
+                            if (d != null) {
+                                durMs = Long.parseLong(d);
+                            }
+                        } catch (Throwable ignored) {}
+                        if (durMs <= 0) durMs = 30000;
+                        double sim = -1; long at = -1;
+                        // Dense timestamps: target moment is
+                        // unknown within the playing video.
+                        int steps = 24;
+                        for (int i = 0; i <= steps; i++) {
+                            long tUs = durMs * 1000L * i / steps;
+                            android.graphics.Bitmap b =
+                                    mmr.getFrameAtTime(tUs,
+                                        android.media
+                                        .MediaMetadataRetriever
+                                        .OPTION_CLOSEST_SYNC);
+                            if (b == null) continue;
+                            double s2 = frameBitmapSim(targets, b);
+                            if (s2 > sim) { sim = s2; at = tUs / 1000; }
+                        }
+                        sims[idx] = sim; bestAt[idx] = at;
+                    } catch (Throwable t) {
+                        Diag.log("frame match failed identity="
+                                + identityTag(small.identity)
+                                + " err=" + t);
+                    } finally {
+                        if (mmr != null) {
+                            try { mmr.release(); }
+                            catch (Throwable ignored) {}
+                        }
+                        tmp.delete();
+                    }
+                }
+            }));
+        }
+        pool.shutdown();
+        try {
+            pool.awaitTermination(30,
+                    java.util.concurrent.TimeUnit.SECONDS);
+        } catch (InterruptedException e) { pool.shutdownNow(); }
+        Group best = null; double bestSim = -1, secondSim = -1;
+        for (int i = 0; i < todo.size(); i++) {
+            Diag.log("frame match identity="
+                    + identityTag(smalls.get(i).identity)
+                    + " sim=" + Math.round(sims[i] * 1000) / 1000.0
+                    + " atMs=" + bestAt[i]);
+            if (sims[i] > bestSim) {
+                secondSim = bestSim; bestSim = sims[i];
+                best = todo.get(i);
+            } else if (sims[i] > secondSim) {
+                secondSim = sims[i];
+            }
+        }
+        double margin = bestSim - Math.max(0, secondSim);
+        if (best != null && ((bestSim >= 0.52 && margin >= 0.035)
+                || (bestSim >= 0.62 && margin >= 0.02))) {
+            Diag.log("frame match selected sim=" + bestSim
+                    + " margin=" + margin);
+            return best;
+        }
+        Diag.log("frame match inconclusive best=" + bestSim
+                + " second=" + secondSim);
+        return null;
+    }
+    private static boolean ambiguous(Group top, Group second) {
+        if (top.playerBound) return false;
+        if (top.codecBound && !second.codecBound
+                && top.score - second.score >= 20) return false;
+        boolean secondComplete = second.combined
+                || second.audioMate != null;
+        boolean aspectTie = Math.abs(top.aspectScore
+                - second.aspectScore) < 5;
+        boolean sustainedClear = top.sustainedScore
+                - second.sustainedScore >= 20;
+        return secondComplete && top.score - second.score < 18
+                && aspectTie && !sustainedClear
+                && !durationsTightMatch(top.dur, second.dur);
+    }
+
     private static void saveCandidates(Context ctx, List<String> urls,
             boolean video) throws Exception {
         List<String> mp4 = new ArrayList<String>();
@@ -969,6 +1461,9 @@ final class FacebookSave {
                 if (currentHits != null && idx < currentHits.length) {
                     c.hits = Math.max(1, currentHits[idx]);
                 }
+                if (currentSpans != null && idx < currentSpans.length) {
+                    c.spanMs = Math.max(0, currentSpans[idx]);
+                }
             }
         }
         if (!video) { saveAudioProbed(ctx, cands); return; }
@@ -993,22 +1488,68 @@ final class FacebookSave {
                     + " order=" + g.maxOrder + " hits=" + g.maxHits
                     + " ageMs=" + (g.minAge == Long.MAX_VALUE
                             ? -1 : g.minAge)
+                    + " recent=" + g.recentCount
+                    + " cands=" + g.candCount
+                    + " recency=" + Math.round(g.recencyScore)
+                    + " aspectScore=" + Math.round(g.aspectScore)
+                    + " span=" + g.maxSpan
+                    + " sustained=" + Math.round(g.sustainedScore)
                     + " combined=" + g.combined
                     + " mate=" + (g.audioMate != null)
                     + " best=" + r.codecV + " " + r.width + "x"
                     + r.height + " size=" + r.size);
         }
         Group top = groups.get(0);
-        // Refuse ambiguous nested-share clusters instead of
-        // saving the wrong post's video (test9 diag).
-        if (groups.size() > 1) {
-            Group second = groups.get(1);
-            boolean secondComplete = second.combined
-                    || second.audioMate != null;
-            if (secondComplete && top.score - second.score < 8
-                    && !durationsTightMatch(top.dur, second.dur)) {
+        // Ambiguous nested-share cluster: resolve internally by
+        // surface frame match; never ask the user to replay.
+        // Refusal only when frame evidence is also inconclusive,
+        // with a non-looping message.
+        boolean topAspectBad = !top.playerBound
+                && !aspectCompatible(top, cands);
+        boolean compatExists = false;
+        if (topAspectBad) {
+            for (Group g : groups) {
+                if (g != top && (g.combined || g.audioMate != null)
+                        && aspectCompatible(g, cands)) {
+                    compatExists = true; break;
+                }
+            }
+        }
+        if (groups.size() > 1 && (ambiguous(top, groups.get(1))
+                || (topAspectBad && compatExists))) {
+            Group matched = frameMatchGroup(ctx, groups, cands);
+            if (matched == null) {
                 throw new Exception(
-                        "无法确认当前视频，请点开播放几秒再保存");
+                        "这次没确认到当前视频，已停止避免下错");
+            }
+            top = matched;
+        }
+        if (top.bestMuxable == null && top.bestAny != null
+                && isId(top.bestAny.identity)) {
+            // Unknown same-video_id renditions may be AVC/HEVC;
+            // deep-probe only those before accepting transcode.
+            deepProbe(cands, top.bestAny.identity);
+            for (Cand c : cands) {
+                if (!c.probed || !top.bestAny.identity.equals(
+                        c.identity)) continue;
+                top.memberUrls.add(c.url);
+                if (c.hasA && !c.hasV && top.audioMate == null
+                        && strictMate(top.bestAny, c, cands)) {
+                    top.audioMate = c;
+                }
+                if (!c.hasV || codecRankStr(c.codecV) >= 9) continue;
+                if (top.bestMuxable == null
+                        || c.area() > top.bestMuxable.area()
+                        || (c.area() == top.bestMuxable.area()
+                        && c.size > top.bestMuxable.size)) {
+                    top.bestMuxable = c;
+                }
+            }
+            if (top.bestMuxable != null) {
+                Diag.log("muxable found by targeted probe codec="
+                        + top.bestMuxable.codecV + " "
+                        + top.bestMuxable.width + "x"
+                        + top.bestMuxable.height);
             }
         }
         Cand target = top.bestMuxable != null
@@ -1022,18 +1563,22 @@ final class FacebookSave {
         List<Cand> attempts = new ArrayList<Cand>();
         Cand audioMate = top.audioMate;
         for (Cand c : cands) {
-            if (!c.probed || !sameGroup(target, c)) continue;
+            if (!c.probed || !top.memberUrls.contains(c.url)) continue;
             if (c.hasV && (codecRankStr(c.codecV) < 9
                     || transcodeTarget)) attempts.add(c);
         }
         Collections.sort(attempts, new Comparator<Cand>() {
             public int compare(Cand a, Cand b) {
-                int ra = codecRankStr(a.codecV), rb = codecRankStr(b.codecV);
+                int ra = codecRankStr(a.codecV) >= 9 ? 1 : 0;
+                int rb = codecRankStr(b.codecV) >= 9 ? 1 : 0;
                 if (ra != rb) return ra - rb;
-                // Combined first: its audio is provably same media.
-                if (a.hasA != b.hasA) return a.hasA ? -1 : 1;
+                // Best muxable quality first (area, then size);
+                // codec/combined only break near-ties.
                 if (a.area() != b.area()) return a.area() > b.area() ? -1 : 1;
                 if (a.size != b.size) return a.size > b.size ? -1 : 1;
+                int ca = codecRankStr(a.codecV), cb = codecRankStr(b.codecV);
+                if (ca != cb) return ca - cb;
+                if (a.hasA != b.hasA) return a.hasA ? -1 : 1;
                 return 0;
             }
         });
@@ -1085,8 +1630,9 @@ final class FacebookSave {
                         } else {
                         if (codecRankStr(v.codecV) >= 9
                                 || needsTranscode(videoMime(vFile))) {
-                            avcFile = transcodeToAvc(ctx, vFile);
-                            File loud = enhanceToFile(ctx, vFile);
+                            File[] te = transcodeAndEnhance(ctx, vFile);
+                            avcFile = te[0];
+                            File loud = te[1];
                             File out = new File(ctx.getCacheDir(),
                                     "zen_fb_out_"
                                     + System.currentTimeMillis() + ".mp4");
@@ -1117,21 +1663,25 @@ final class FacebookSave {
                         // Video + audio pair in parallel.
                         final Cand am = audioMate;
                         final File af = audioFile;
+                        final File[] loudBox = new File[1];
                         final Exception[] aErr = new Exception[1];
                         DlTracker tr = new DlTracker(
                                 Math.max(1, v.size) + Math.max(1, am.size));
                         Thread at = new Thread(new Runnable() {
                             public void run() {
-                                try { downloadFast(am, af, tr); }
-                                catch (Exception e) { aErr[0] = e; }
+                                try {
+                                    downloadFast(am, af, tr);
+                                    // Loudness overlaps the video
+                                    // download on the main thread.
+                                    loudBox[0] = enhanceToFile(ctx, af);
+                                } catch (Exception e) { aErr[0] = e; }
                             }
                         }, "zen-fb-audio-dl");
                         at.start();
                         if (!downloaded) downloadFast(v, vFile, tr);
                         at.join();
                         if (aErr[0] != null) throw aErr[0];
-                        // Loudness once, reused across mux attempts.
-                        loudAudio = enhanceToFile(ctx, audioFile);
+                        loudAudio = loudBox[0];
                     } else if (!downloaded) {
                         DlTracker tr = new DlTracker(v.size);
                         downloadFast(v, vFile, tr);
@@ -1177,6 +1727,33 @@ final class FacebookSave {
             if (audioFile != null) audioFile.delete();
             if (loudAudio != null) loudAudio.delete();
         }
+    }
+
+    // Transcode (only when unavoidable) and loudness in
+    // parallel instead of sequentially. Returns {avc, loud}.
+    private static File[] transcodeAndEnhance(final Context ctx,
+            final File in) throws Exception {
+        final File[] out = new File[2];
+        final Exception[] err = new Exception[2];
+        Thread t = new Thread(new Runnable() {
+            public void run() {
+                try { out[1] = enhanceToFile(ctx, in); }
+                catch (Exception e) { err[1] = e; }
+            }
+        }, "zen-fb-loudness");
+        t.start();
+        try { out[0] = transcodeToAvc(ctx, in); }
+        catch (Exception e) { err[0] = e; }
+        t.join();
+        if (err[0] != null) {
+            if (out[1] != null) out[1].delete();
+            throw err[0];
+        }
+        if (err[1] != null) {
+            if (out[0] != null) out[0].delete();
+            throw err[1];
+        }
+        return out;
     }
 
     // Enhance audio once into a temp file (original-track extract
@@ -1256,7 +1833,15 @@ final class FacebookSave {
                     if (avcFile == null) {
                         saveCombinedVideo(ctx, vFile, big.url);
                     } else {
-                        File loud = enhanceToFile(ctx, vFile);
+                        File loud;
+                        if (avcFile != null) {
+                            // avcFile already done above; loudness
+                            // alone (legacy path transcodes first
+                            // to validate codec before audio work).
+                            loud = enhanceToFile(ctx, vFile);
+                        } else {
+                            loud = enhanceToFile(ctx, vFile);
+                        }
                         File out = new File(ctx.getCacheDir(),
                                 "zen_fb_out_"
                                 + System.currentTimeMillis() + ".mp4");
@@ -1404,24 +1989,51 @@ final class FacebookSave {
                 throw new Exception("没找到与当前视频匹配的音频");
             }
         } else {
-            java.util.Set<String> groups = new java.util.HashSet<String>();
+            // Same deterministic binding as video: player-bound
+            // identity, else group scoring, else internal frame
+            // match. No save-video-first loop.
+            List<Group> groups = scoreGroups(cands);
+            Group top = groups.isEmpty() ? null : groups.get(0);
+            boolean audioTopBad = top != null && !top.playerBound
+                    && !aspectCompatible(top, cands);
+            boolean audioCompat = false;
+            if (audioTopBad) {
+                for (Group g : groups) {
+                    if (g != top && (g.combined
+                            || g.audioMate != null)
+                            && aspectCompatible(g, cands)) {
+                        audioCompat = true; break;
+                    }
+                }
+            }
+            if (top != null && groups.size() > 1
+                    && (ambiguous(top, groups.get(1))
+                    || (audioTopBad && audioCompat))) {
+                top = frameMatchGroup(ctx, groups, cands);
+            }
+            if (top == null) {
+                throw new Exception(
+                        "这次没确认到当前音频，已停止避免下错");
+            }
+            Diag.log("audio group identity="
+                    + identityTag(top.bestAny == null ? null
+                            : top.bestAny.identity)
+                    + " playerBound=" + top.playerBound);
             for (Cand c : cands) {
-                if (!c.probed || !c.hasA) continue;
-                String g = c.identity != null
-                        && c.identity.startsWith("id:")
-                        ? c.identity
-                        : (c.dur > 0 ? "dur:" + (c.dur / 1000)
-                                : "file:" + c.identity);
-                groups.add(g);
+                if (!c.probed || !c.hasA
+                        || !top.memberUrls.contains(c.url)) continue;
                 if (chosen == null || (!c.hasV && chosen.hasV)
                         || (!c.hasV && !chosen.hasV
-                                && c.size > chosen.size)) {
+                                && c.size > chosen.size)
+                        || (c.hasV && chosen.hasV
+                                && c.size < chosen.size)) {
                     chosen = c;
                 }
             }
-            if (groups.size() != 1 || chosen == null) {
+            if (chosen == null) chosen = top.audioMate;
+            if (chosen == null) {
                 throw new Exception(
-                        "音频无法确认，请先保存视频再保存音频");
+                        "这次没确认到当前音频，已停止避免下错");
             }
         }
         Diag.log("audio chosen size=" + chosen.size + " dur=" + chosen.dur
@@ -1750,6 +2362,7 @@ private static void saveDashVideo(Context ctx, DashSelection sel)
         }
         sel.videos = muxable;
         sel.video = muxable.get(0);
+        final File[] dashLoudBox = new File[1];
         Diag.log("dash selected codec=" + sel.video.codecs + " "
                 + sel.video.width + "x" + sel.video.height
                 + " bw=" + sel.video.bandwidth);
@@ -1775,7 +2388,21 @@ private static void saveDashVideo(Context ctx, DashSelection sel)
             }
             double gain = -1;
             File audioForMux = null;
+            // When transcode is unavoidable, loudness runs in
+            // parallel with it (started here, joined in attempt).
+            Thread dashLoudThread = null;
+            if (dashTranscode) {
+                dashLoudThread = new Thread(new Runnable() {
+                    public void run() {
+                        try {
+                            dashLoudBox[0] = enhanceToFile(ctx, aTmp);
+                        } catch (Throwable ignored) {}
+                    }
+                }, "zen-fb-loudness");
+                dashLoudThread.start();
+            }
             try {
+                if (dashTranscode) throw new Exception("parallel");
                 gain = enhanceAudio(ctx, aTmp, loudAudio);
                 if (gain > 0 && hasTrack(loudAudio, "audio/")) {
                     audioForMux = loudAudio;
@@ -1783,7 +2410,7 @@ private static void saveDashVideo(Context ctx, DashSelection sel)
             } catch (Throwable t) {
                 Diag.log("dash loudness failed, original audio mux: " + t);
             }
-            if (audioForMux == null) {
+            if (audioForMux == null && !dashTranscode) {
                 extractAudioTrack(aTmp, loudAudio);
                 audioForMux = loudAudio;
             }
@@ -1812,6 +2439,16 @@ private static void saveDashVideo(Context ctx, DashSelection sel)
                             || needsTranscode(videoMime(vTmp))) {
                         dashAvc = transcodeToAvc(ctx, vTmp);
                         muxSrc = dashAvc;
+                        if (dashLoudThread != null) {
+                            dashLoudThread.join();
+                            if (dashLoudBox[0] != null) {
+                                audioForMux = dashLoudBox[0];
+                            }
+                        }
+                        if (audioForMux == null) {
+                            extractAudioTrack(aTmp, loudAudio);
+                            audioForMux = loudAudio;
+                        }
                     }
                     if (out.exists()) out.delete();
                     noteOverall(95, "Zen：合成视频", -1);
@@ -1842,6 +2479,7 @@ private static void saveDashVideo(Context ctx, DashSelection sel)
             vTmp.delete();
             aTmp.delete();
             loudAudio.delete();
+            if (dashLoudBox[0] != null) dashLoudBox[0].delete();
             out.delete();
         }
     }
