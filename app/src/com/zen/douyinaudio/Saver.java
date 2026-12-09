@@ -656,8 +656,7 @@ public final class Saver {
 
         File pcmFile = new File(ctx.getCacheDir(), "dy_pcm_" + System.currentTimeMillis() + ".pcm");
         FileOutputStream pcmOut = new FileOutputStream(pcmFile);
-        long peak = 0;
-        double sumSq = 0;
+        Loudness.Analyzer analyzer = new Loudness.Analyzer();
         long totalSamples = 0;
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
         boolean inDone = false, outDone = false;
@@ -695,13 +694,8 @@ public final class Saver {
                         int r = Math.min(n, chunk.length);
                         ob.get(chunk, 0, r);
                         pcmOut.write(chunk, 0, r);
-                        for (int i = 0; i + 1 < r; i += 2) {
-                            int s = (chunk[i] & 0xff) | (chunk[i + 1] << 8);
-                            int a = s < 0 ? -s : s;
-                            if (a > peak) peak = a;
-                            sumSq += (double) s * (double) s;
-                            totalSamples++;
-                        }
+                        analyzer.addPcm(chunk, r, channels, sampleRate);
+                        totalSamples += r / 2;
                         n -= r;
                     }
                 }
@@ -714,17 +708,11 @@ public final class Saver {
         ex.release();
         pcmOut.close();
 
-        if (totalSamples == 0 || peak == 0) {
-            if (gainOut != null) gainOut[0] = 0;
-            pcmFile.delete();
-            return false;
-        }
-        double peakN = peak / 32768.0;
-        double rmsN = Math.sqrt(sumSq / totalSamples) / 32768.0;
-        double gain = Math.min(0.30 / rmsN, 10.0);
-        XLog.log(TAG + "levels peak=" + peakN + " rms=" + rmsN + " gain=" + gain);
+        Loudness.Plan plan = analyzer.finish();
+        double gain = plan.gain;
+        XLog.log(TAG + plan.diag());
         if (gainOut != null) gainOut[0] = gain;
-        if (gain < (aggressive ? 1.01 : 1.1)) {
+        if (totalSamples == 0 || plan.skip) {
             pcmFile.delete();
             return false;
         }
@@ -756,19 +744,7 @@ public final class Saver {
                                 MediaCodec.BUFFER_FLAG_END_OF_STREAM);
                         inDone2 = true;
                     } else {
-                        for (int i = 0; i + 1 < rd; i += 2) {
-                            int s = (inChunk[i] & 0xff) | (inChunk[i + 1] << 8);
-                            double v = (s / 32768.0) * gain;
-                            double a = Math.abs(v);
-                            if (a > 0.90) {
-                                v = Math.signum(v) * (0.90 + 0.10 * Math.tanh((a - 0.90) / 0.10));
-                            }
-                            int o = (int) (v * 32767);
-                            if (o > 32767) o = 32767;
-                            if (o < -32768) o = -32768;
-                            inChunk[i] = (byte) (o & 0xff);
-                            inChunk[i + 1] = (byte) ((o >> 8) & 0xff);
-                        }
+                        Loudness.apply(inChunk, rd, plan);
                         ib.clear();
                         ib.put(inChunk, 0, rd);
                         long pts = framesQueued * 1000000L / sampleRate;

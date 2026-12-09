@@ -56,6 +56,24 @@ public class MainHook implements IXposedHookLoadPackage {
             }
             return;
         }
+        // Instagram: fully isolated branch, added 2026-12-09 (1.4-test1).
+        if ("com.instagram.android".equals(lpparam.packageName)) {
+            try {
+                InstagramHook.init(lpparam);
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + "instagram init failed: " + t);
+            }
+            return;
+        }
+        // Facebook: fully isolated branch, added 2026-12-10 (1.5-test1).
+        if ("com.facebook.katana".equals(lpparam.packageName)) {
+            try {
+                FacebookHook.init(lpparam);
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + "facebook init failed: " + t);
+            }
+            return;
+        }
         if (!DOUYIN_PKG.equals(lpparam.packageName)) return;
         if (!lpparam.packageName.equals(lpparam.processName)) return;
         XposedBridge.log(TAG + "loaded into process " + lpparam.processName);

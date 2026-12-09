@@ -1286,8 +1286,7 @@ public final class XhsHook {
         File pcmFile = new File(cacheDir, "xhs_pcm_" + System.currentTimeMillis() + ".pcm");
         ByteArrayOutputStream pcmMem = new ByteArrayOutputStream();
         FileOutputStream pcmOut = null; // non-null once PCM spills to disk
-        long peak = 0;
-        double sumSq = 0;
+        Loudness.Analyzer analyzer = new Loudness.Analyzer();
         long totalSamples = 0;
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
         boolean inDone = false, outDone = false;
@@ -1334,13 +1333,8 @@ public final class XhsHook {
                             pcmMem = null;
                             pcmOut.write(chunk, 0, r);
                         }
-                        for (int i = 0; i + 1 < r; i += 2) {
-                            int smp = (chunk[i] & 0xff) | (chunk[i + 1] << 8);
-                            int a = smp < 0 ? -smp : smp;
-                            if (a > peak) peak = a;
-                            sumSq += (double) smp * (double) smp;
-                            totalSamples++;
-                        }
+                        analyzer.addPcm(chunk, r, channels, sampleRate);
+                        totalSamples += r / 2;
                         n -= r;
                     }
                 }
@@ -1353,22 +1347,11 @@ public final class XhsHook {
         ex.release();
         if (pcmOut != null) pcmOut.close();
 
-        if (totalSamples == 0 || peak == 0) {
-            pcmFile.delete();
-            return false;
-        }
-        double peakN = peak / 32768.0;
-        double rmsN = Math.sqrt(sumSq / totalSamples) / 32768.0;
-        double gain = Math.min(0.30 / rmsN, 10.0);
-        log("xhs levels peak=" + peakN + " rms=" + rmsN + " gain=" + gain);
-        if (peakN >= 0.98 && gain <= 2.0) {
-            log("xhs enhance skipped: already loud (peak=" + peakN + " gain=" + gain + ")");
-            pcmFile.delete();
-            return false;
-        }
-        if (gain < 1.2) {
-            // Already loud enough: a full re-encode buys almost nothing
-            // and costs the most time. Caller falls back to lossless remux.
+        Loudness.Plan plan = analyzer.finish();
+        double gain = plan.gain;
+        log("xhs " + plan.diag());
+        if (totalSamples == 0 || plan.skip) {
+            // Already loud enough: caller falls back to lossless remux.
             pcmFile.delete();
             return false;
         }
@@ -1417,19 +1400,7 @@ public final class XhsHook {
                                 MediaCodec.BUFFER_FLAG_END_OF_STREAM);
                         inDone2 = true;
                     } else {
-                        for (int i = 0; i + 1 < rd; i += 2) {
-                            int smp = (inChunk[i] & 0xff) | (inChunk[i + 1] << 8);
-                            double v = (smp / 32768.0) * gain;
-                            double a = Math.abs(v);
-                            if (a > 0.90) {
-                                v = Math.signum(v) * (0.90 + 0.10 * Math.tanh((a - 0.90) / 0.10));
-                            }
-                            int o = (int) (v * 32767);
-                            if (o > 32767) o = 32767;
-                            if (o < -32768) o = -32768;
-                            inChunk[i] = (byte) (o & 0xff);
-                            inChunk[i + 1] = (byte) ((o >> 8) & 0xff);
-                        }
+                        Loudness.apply(inChunk, rd, plan);
                         ib.clear();
                         ib.put(inChunk, 0, rd);
                         long pts = framesQueued * 1000000L / sampleRate;

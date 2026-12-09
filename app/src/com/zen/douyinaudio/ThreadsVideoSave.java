@@ -1825,17 +1825,15 @@ public class ThreadsVideoSave {
     // Pure logic, JVM-testable.
     static double audioGain(double peakN, double rmsN) {
         if (rmsN <= 0 || peakN <= 0) return -1;
-        double gain = rawLoudnessGain(rmsN);
-        if (gain < 1.2) return -1;
-        if (peakN >= 0.98 && gain <= 2.0) return -1;
-        return gain;
+        // Never skip: 1.30x floor even when already loud.
+        return Math.max(rawLoudnessGain(rmsN), 1.30);
     }
 
     // Uncapped-decision gain toward RMS 0.30 (cap 10x), before the
     // skip rules. Used for logging skipped video loudness.
     static double rawLoudnessGain(double rmsN) {
         if (rmsN <= 0) return 0;
-        return Math.min(0.30 / rmsN, 10.0);
+        return Math.min(0.34 / rmsN, 10.0);
     }
 
     // Video-save loudness decision: identical recipe/skip rules to
@@ -2181,8 +2179,7 @@ public class ThreadsVideoSave {
         File pcmFile = new File(ctx.getCacheDir(),
                 "zen_threads_pcm_" + System.currentTimeMillis() + ".pcm");
         FileOutputStream pcmOut = new FileOutputStream(pcmFile);
-        long peak = 0;
-        double sumSq = 0;
+        Loudness.Analyzer analyzer = new Loudness.Analyzer();
         long totalSamples = 0;
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
         boolean inDone = false, outDone = false;
@@ -2222,13 +2219,8 @@ public class ThreadsVideoSave {
                         int r = Math.min(n, chunk.length);
                         ob.get(chunk, 0, r);
                         pcmOut.write(chunk, 0, r);
-                        for (int i = 0; i + 1 < r; i += 2) {
-                            int s = (chunk[i] & 0xff) | (chunk[i + 1] << 8);
-                            int a = s < 0 ? -s : s;
-                            if (a > peak) peak = a;
-                            sumSq += (double) s * (double) s;
-                            totalSamples++;
-                        }
+                        analyzer.addPcm(chunk, r, channels, sampleRate);
+                        totalSamples += r / 2;
                         n -= r;
                     }
                 }
@@ -2243,16 +2235,16 @@ public class ThreadsVideoSave {
         ex.release();
         pcmOut.close();
 
-        if (totalSamples == 0 || peak == 0) {
+        Loudness.Plan plan = analyzer.finish();
+        double gain = plan.gain;
+        log(plan.diag());
+        if (totalSamples == 0 || plan.gain == 0) {
             pcmFile.delete();
             return 0;
         }
-        double peakN = peak / 32768.0;
-        double rmsN = Math.sqrt(sumSq / totalSamples) / 32768.0;
-        double gain = audioGain(peakN, rmsN);
-        if (gain < 0) {
+        if (plan.skip) {
             pcmFile.delete();
-            return -rawLoudnessGain(rmsN);
+            return -gain;
         }
 
         MediaFormat outFmt = MediaFormat.createAudioFormat(
@@ -2285,20 +2277,7 @@ public class ThreadsVideoSave {
                                 MediaCodec.BUFFER_FLAG_END_OF_STREAM);
                         inDone2 = true;
                     } else {
-                        for (int i = 0; i + 1 < rd; i += 2) {
-                            int s = (inChunk[i] & 0xff) | (inChunk[i + 1] << 8);
-                            double v = (s / 32768.0) * gain;
-                            double a = Math.abs(v);
-                            if (a > 0.90) {
-                                v = Math.signum(v)
-                                        * (0.90 + 0.10 * Math.tanh((a - 0.90) / 0.10));
-                            }
-                            int o = (int) (v * 32767);
-                            if (o > 32767) o = 32767;
-                            if (o < -32768) o = -32768;
-                            inChunk[i] = (byte) (o & 0xff);
-                            inChunk[i + 1] = (byte) ((o >> 8) & 0xff);
-                        }
+                        Loudness.apply(inChunk, rd, plan);
                         ib.clear();
                         ib.put(inChunk, 0, rd);
                         long pts = framesQueued * 1000000L / sampleRate;

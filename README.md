@@ -1,19 +1,37 @@
-# Zen — 抖音 / 小红书 / Threads
+# Zen — 抖音 / 小红书
+Threads / Instagram / Facebook
 
-一个 LSPosed 模块，三个用途：
+一个 LSPosed 模块，五个用途：
 
 - **抖音**：复制链接存音频；
   分享面板「保存视频」存无水印视频。
   音量自动增强。
-- **小红书**：分享面板里多一个「保存音频」按钮，点一下即把当前笔记的音频存下来（作者禁止保存的笔记也可以）。
+- **小红书**：分享面板「保存音频」
+  存当前笔记的音频。
+  作者禁止保存的也可以。
 - **Threads**：自动过滤广告帖子，推荐内容不受影响；
   「保存」存视频，「限制」存音频，音量自动增强。
+- **Instagram**：自动过滤广告帖子；
+  「保存视频」「保存音频」
+  音量自动增强。
+- **Facebook**：「保存视频」「保存音频」
+  无水印，音量自动增强。
 
-An LSPosed module for Douyin (TikTok CN), Xiaohongshu and Threads: auto-save Douyin audio in the background, save Xiaohongshu audio from the share panel, filter Threads feed ads, save Threads videos and audio with loudness enhancement.
+An LSPosed module for Douyin (TikTok CN),
+Xiaohongshu, Threads, Instagram and Facebook:
+save audio and video with loudness enhancement,
+and filter Threads and Instagram feed ads.
 
 ## 说明
 
-- 本模块是作者**个人自用**的小工具，在作者本人的手机（Android 10 + 抖音 41.3 + 小红书 9.57.0 Google Play 版 + Threads 457.0.0.57.74）上开发和测试，顺手公开出来，仅供学习交流。
+- 本模块是作者**个人自用**的小工具，
+  在作者本人的手机上开发和测试：
+  Android 10 + 抖音 41.3
+  + 小红书 9.57.0 Google Play 版
+  + Threads 457.0.0.57.74
+  + Instagram 457.0.0.55.73
+  + Facebook 589.0.0.103.55。
+  顺手公开出来，仅供学习交流。
 - **只保证在作者的手机上能跑**：其他机型、系统或抖音版本未做测试，用不了属于正常情况；作者没有你的设备，无法远程修复，请勿催更或要求适配。
 - **随缘更新**：不保证维护，提 Issue 不保证回复。
 - 下载的内容请仅限个人欣赏，尊重原作者版权，勿用于商业用途或二次传播。
@@ -51,18 +69,47 @@ An LSPosed module for Douyin (TikTok CN), Xiaohongshu and Threads: auto-save Dou
   音频存到 **音乐 / Threads**
   不会真的限制对方
 - **音量增强**：视频、音频都自动增强
-  不破坏音频，音量拉到最大
+  不破坏音质，音量拉到最大
   本来就响的原样保存
 - **自动适配版本**：运行时按特征现找挂钩点
   不锁死 Threads 版本
 
+### Instagram 部分
+
+- **过滤广告**：广告、推广帖子都拦
+- **只拦广告**：推荐内容不受影响
+- **保存视频**：菜单点「保存视频」
+  视频存到 **Movies/Instagram**
+- **保存音频**：菜单点「保存音频」
+  音频存到 **音乐 / Instagram**
+- **音量增强**：视频、音频都自动增强
+  不破坏音质，音量拉到最大
+  本来就响的原样保存
+- **自动适配版本**：运行时按特征现找挂钩点
+  不锁死 Instagram 版本
+
+### Facebook 部分
+
+- **保存视频**：菜单点「保存视频」
+  无水印，存到 **Movies/Facebook**
+- **保存音频**：菜单点「保存音频」
+  音频存到 **音乐 / Facebook**
+- **音量增强**：视频、音频都自动增强
+  不破坏音质，音量拉到最大
+  本来就响的原样保存
+- **自动适配版本**：运行时按特征现找挂钩点
+  不锁死 Facebook 版本
+
 ## 安装
 
 1. 安装 APK
-2. 在 LSPosed 中启用本模块，作用域按需勾选 **抖音**、**小红书** 和/或 **Threads**
+2. 在 LSPosed 中启用本模块，
+   作用域按需勾选 **抖音**、**小红书**、
+   **Threads**、**Instagram**、**Facebook**
 3. **点一次桌面上的 Zen 图标**（看到「已激活」页面即可）——这一步不能省：未启动过的应用处于系统「已停止」状态，后台服务会被系统拒绝启动
 4. **国产 ROM 必看**：到 系统设置 → 应用管理 → Zen，打开 **自启动**，并把 **省电策略 / 电池优化** 设为 **无限制**。系统更新或模块更新后若保存突然失效，先检查这一项
-5. 强行停止一次相关 App（抖音 / 小红书 / Threads），重新打开
+5. 强行停止一次相关 App，
+   重新打开
 
 ## 使用
 
@@ -74,6 +121,13 @@ Threads：直接刷信息流，广告会被过滤。
 视频帖子点 ••• 菜单「保存」存视频，
 点「限制」存音频。
 
+Instagram：直接刷信息流，广告会被过滤。
+视频帖子点菜单「保存视频」存视频，
+点「保存音频」存音频。
+
+Facebook：视频帖子点菜单「保存视频」存视频，
+点「保存音频」存音频。
+
 ## 环境要求
 
 - Android 10（已在 Android 10 + LSPosed API 102 上实测；理论上支持 Android 6.0+）
@@ -81,6 +135,8 @@ Threads：直接刷信息流，广告会被过滤。
 - 抖音（作用域包名 `com.ss.android.ugc.aweme`）
 - 小红书 9.57.0（Google Play 版，作用域包名 `com.xingin.xhs`；其他版本未测试）
 - Threads 457.0.0.57.74（作用域包名 `com.instagram.barcelona`；自动适配，不锁版本）
+- Instagram 457.0.0.55.73（作用域包名 `com.instagram.android`；自动适配，不锁版本）
+- Facebook 589.0.0.103.55（作用域包名 `com.facebook.katana`；自动适配，不锁版本）
 
 ## 工作原理
 
@@ -96,6 +152,15 @@ Threads 部分：按广告标记过滤信息流，
 「保存」取视频地址下载并增强音量，
 「限制」提取音频并增强音量。
 
+Instagram 部分：按广告标记过滤信息流，
+缓存里恢复的广告在显示前拦下。
+「保存视频」取视频地址下载并增强音量，
+「保存音频」提取音频并增强音量。
+
+Facebook 部分：「保存视频」取视频地址
+下载并增强音量，
+「保存音频」提取音频并增强音量。
+
 ## 构建
 
 无 Gradle，只需 JDK 17 + Android SDK（platform android-30、build-tools 30.0.3）：
@@ -109,7 +174,15 @@ bash build.sh   # 产物 build/Zen.apk
 
 ## 免责声明
 
-1. **无隶属关系**：本项目与抖音（Douyin）、小红书（Xiaohongshu）、Threads 及其运营方均无任何隶属、授权、赞助或合作关系；文中提及的「抖音 / Douyin」「小红书 / Xiaohongshu」「Threads」名称仅为描述性引用，相关商标归其权利方所有。
+1. **无隶属关系**：本项目与抖音（Douyin）、
+   小红书（Xiaohongshu）、Threads、
+   Instagram、Facebook 及其运营方
+   均无任何隶属、授权、赞助或合作关系；
+   文中提及的「抖音 / Douyin」
+   「小红书 / Xiaohongshu」「Threads」
+   「Instagram」「Facebook」名称
+   仅为描述性引用，
+   相关商标归其权利方所有。
 2. **本地运行、不分发内容**：本模块仅在使用者自己的设备上本地运行，本项目不托管、不存储、不分发任何音频或视频内容。解析环节经由第三方公开接口完成，接口的可用性与合规性由相应服务提供方负责。
 3. **使用者责任**：使用者应确保自己有权保存所获取的内容，并遵守所在地法律法规及相关平台的服务条款；因下载、保存或传播内容引发的任何后果由使用者自行承担，作者不承担任何责任。
 4. **权利方联系**：如权利方认为本项目涉及侵权，请通过 GitHub Issue 与作者联系，核实后将第一时间处理（包括删除相关内容或下架本项目）。

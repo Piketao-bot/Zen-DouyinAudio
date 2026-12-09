@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.zen.douyinaudio"
-    android:versionCode="70"
-    android:versionName="1.3">
+    android:versionCode="127"
+    android:versionName="1.4">
     <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="30" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -25,7 +25,7 @@
             </intent-filter>
         </activity-alias>
         <meta-data android:name="xposedmodule" android:value="true" />
-        <meta-data android:name="xposeddescription" android:value="抖音复制链接存音频；小红书保存音频；Threads 去广告、保存视频、保存音频" />
+        <meta-data android:name="xposeddescription" android:value="抖音存音频、视频；小红书保存音频；Threads 去广告、保存视频、保存音频；Instagram 去广告、保存视频、保存音频；Facebook 保存视频、保存音频" />
         <meta-data android:name="xposedminversion" android:value="82" />
         <meta-data android:name="xposedscope" android:resource="@array/xposed_scope" />
     </application>

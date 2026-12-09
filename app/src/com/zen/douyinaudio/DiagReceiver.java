@@ -12,6 +12,8 @@ public class DiagReceiver extends BroadcastReceiver {
     public void onReceive(final Context context, Intent intent) {
         if (intent == null) return;
         final String line = intent.getStringExtra("line");
+        final boolean ig = "instagram".equals(intent.getStringExtra("target"));
+        final boolean fb = "facebook".equals(intent.getStringExtra("target"));
         if (line == null) return;
         final PendingResult pending = goAsync();
         final Context app = context.getApplicationContext();
@@ -19,7 +21,9 @@ public class DiagReceiver extends BroadcastReceiver {
             @Override
             public void run() {
                 try {
-                    DouyinDiag.writeFromModule(app, line);
+                    if (fb) FacebookDiag.writeFromModule(app, line);
+                    else if (ig) InstagramDiag.writeFromModule(app, line);
+                    else DouyinDiag.writeFromModule(app, line);
                 } catch (Throwable t) {
                     XLog.log("DyVideo: diag receiver write failed: " + t);
                 } finally {
