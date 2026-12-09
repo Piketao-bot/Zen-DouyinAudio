@@ -1417,6 +1417,112 @@ final class FacebookSave {
                 + " second=" + secondSim);
         return null;
     }
+
+    // 1.5-test1 (new series): diag 06:47 selected group was
+    // AV1-only dur=47300 while rank1 was an AVC combined group
+    // dur=47436, same aspect -- same media split across DASH
+    // (vid:) and progressive identities. Attempts only took
+    // top-group members, so it transcoded 1076x1912 AV1 and
+    // stalled at 92%. Before accepting transcode, look for a
+    // near-duration (<=300ms) same-aspect muxable donor group
+    // and verify it is the SAME media by comparing frames at
+    // identical timestamps (same-media sim ~0.95+, different
+    // posts ~0.4-0.6). Unverified donors are never merged:
+    // no串台. Verified donor members join the top group so
+    // attempts prefer the AVC combined rendition; loudness
+    // path unchanged.
+    private static Cand smallestMember(Group g, List<Cand> cands) {
+        Cand small = null;
+        for (Cand c : cands) {
+            if (!c.probed || !c.hasV
+                    || !g.memberUrls.contains(c.url)) continue;
+            if (c.size <= 0 || c.size > 6L * 1024 * 1024) continue;
+            if (small == null || c.size < small.size) small = c;
+        }
+        return small;
+    }
+    private static double verifySameMedia(Context ctx, Group a,
+            Group b, List<Cand> cands) {
+        Cand sa = smallestMember(a, cands);
+        Cand sb = smallestMember(b, cands);
+        if (sa == null || sb == null) return -1;
+        File fa = new File(ctx.getCacheDir(), "zen_fb_verify_a_"
+                + System.currentTimeMillis() + ".mp4");
+        File fb = new File(ctx.getCacheDir(), "zen_fb_verify_b_"
+                + System.currentTimeMillis() + ".mp4");
+        android.media.MediaMetadataRetriever ma = null, mb = null;
+        try {
+            downloadFast(sa, fa, null);
+            downloadFast(sb, fb, null);
+            ma = new android.media.MediaMetadataRetriever();
+            mb = new android.media.MediaMetadataRetriever();
+            ma.setDataSource(fa.getAbsolutePath());
+            mb.setDataSource(fb.getAbsolutePath());
+            long durMs = Math.min(a.dur, b.dur);
+            if (durMs <= 0) return -1;
+            double[] fracs = {0.15, 0.35, 0.55, 0.75, 0.9};
+            double sum = 0, min = 1; int n = 0;
+            for (double fr : fracs) {
+                long tUs = (long) (durMs * 1000L * fr);
+                android.graphics.Bitmap ba = ma.getFrameAtTime(tUs,
+                        android.media.MediaMetadataRetriever
+                                .OPTION_CLOSEST_SYNC);
+                android.graphics.Bitmap bb = mb.getFrameAtTime(tUs,
+                        android.media.MediaMetadataRetriever
+                                .OPTION_CLOSEST_SYNC);
+                if (ba == null || bb == null) continue;
+                java.util.List<FrameFeat> t =
+                        new ArrayList<FrameFeat>();
+                t.add(featOf(bitmapPixels(ba), 64, 64));
+                double sim = frameBitmapSim(t, bb);
+                if (sim < 0) continue;
+                sum += sim; min = Math.min(min, sim); n++;
+            }
+            if (n < 3) return -1;
+            double mean = sum / n;
+            Diag.log("donor verify identity="
+                    + identityTag(sb.identity) + " meanSim="
+                    + Math.round(mean * 1000) / 1000.0
+                    + " minSim=" + Math.round(min * 1000) / 1000.0
+                    + " frames=" + n);
+            return (mean >= 0.80 && min >= 0.65) ? mean : -1;
+        } catch (Throwable t) {
+            Diag.log("donor verify failed err=" + t);
+            return -1;
+        } finally {
+            if (ma != null) try { ma.release(); } catch (Throwable i) {}
+            if (mb != null) try { mb.release(); } catch (Throwable i) {}
+            fa.delete(); fb.delete();
+        }
+    }
+    private static void mergeMuxableDonor(Context ctx, Group top,
+            List<Group> groups, List<Cand> cands) {
+        if (top.bestMuxable != null || top.bestAny == null) return;
+        for (Group g : groups) {
+            if (g == top || g.bestMuxable == null) continue;
+            if (Math.abs(g.dur - top.dur) > 300) continue;
+            Cand r = g.bestMuxable;
+            if (r.width <= 0 || r.height <= 0
+                    || top.bestAny.width <= 0
+                    || top.bestAny.height <= 0) continue;
+            double aspA = (double) top.bestAny.width
+                    / top.bestAny.height;
+            double aspB = (double) r.width / r.height;
+            if (Math.abs(Math.log(aspB / aspA)) > 0.15) continue;
+            if (!aspectCompatible(g, cands)) continue;
+            double sim = verifySameMedia(ctx, top, g, cands);
+            if (sim < 0) continue;
+            top.memberUrls.addAll(g.memberUrls);
+            top.bestMuxable = r;
+            if (g.combined) top.combined = true;
+            Diag.log("muxable donor merged identity="
+                    + identityTag(r.identity) + " codec=" + r.codecV
+                    + " " + r.width + "x" + r.height
+                    + " durDiffMs=" + Math.abs(g.dur - top.dur)
+                    + " sim=" + Math.round(sim * 1000) / 1000.0);
+            return;
+        }
+    }
     private static boolean ambiguous(Group top, Group second) {
         if (top.playerBound) return false;
         if (top.codecBound && !second.codecBound
@@ -1551,6 +1657,9 @@ final class FacebookSave {
                         + top.bestMuxable.width + "x"
                         + top.bestMuxable.height);
             }
+        }
+        if (top.bestMuxable == null) {
+            mergeMuxableDonor(ctx, top, groups, cands);
         }
         Cand target = top.bestMuxable != null
                 ? top.bestMuxable : top.bestAny;
@@ -1716,6 +1825,15 @@ final class FacebookSave {
                     lastError = e;
                     Diag.log("video attempt " + (i + 1) + "/" + maxAttempts
                             + " codec=" + v.codecV + " failed: " + e);
+                    String em = String.valueOf(e.getMessage());
+                    if (em.contains("transcode stalled")
+                            || em.contains("transcode deadline")
+                            || em.contains("transcode eos stalled")
+                            || em.contains("transcode encoder stalled")) {
+                        Diag.log("transcode stall: no further "
+                                + "rendition retries");
+                        break;
+                    }
                 } finally {
                     vFile.delete();
                     if (avcFile != null) avcFile.delete();
@@ -2711,8 +2829,14 @@ private static String videoMime(File file) {
         long lastProgress = System.currentTimeMillis();
         long t0 = lastProgress;
         try {
+            long deadlineMs = Math.max(60000L,
+                    (durUs / 1000L) * 16 / 10);
             while (!encDone) {
-                if (System.currentTimeMillis() - lastProgress > 30000) {
+                if (System.currentTimeMillis() - t0 > deadlineMs) {
+                    throw new Exception("transcode deadline frames="
+                            + frames + " deadlineMs=" + deadlineMs);
+                }
+                if (System.currentTimeMillis() - lastProgress > 20000) {
                     throw new Exception("transcode stalled frames="
                             + frames);
                 }
@@ -2764,7 +2888,7 @@ private static String videoMime(File file) {
                                     muxStarted = st[1] == 1;
                                     if (st[2] == 1) encDone = true;
                                     if (System.currentTimeMillis()
-                                            - lastProgress > 30000) {
+                                            - lastProgress > 20000) {
                                         throw new Exception(
                                                 "transcode encoder stalled");
                                     }
@@ -2793,6 +2917,12 @@ private static String videoMime(File file) {
                                             muxer, outTrack, muxStarted);
                                     outTrack = st[0];
                                     muxStarted = st[1] == 1;
+                                    if (st[2] == 1) encDone = true;
+                                    if (System.currentTimeMillis()
+                                            - lastProgress > 20000) {
+                                        throw new Exception(
+                                                "transcode eos stalled");
+                                    }
                                 }
                             }
                             encoder.queueInputBuffer(eidx, 0, 0,
