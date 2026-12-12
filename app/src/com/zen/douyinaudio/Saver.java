@@ -54,6 +54,33 @@ public final class Saver {
     public static volatile String lastMuxPtsMode = "?";
     public static volatile long lastAudioRmsSamples = 0;
 
+    // 1.6 double-copy state (module process): last video id saved via
+    // copy, and whether the most recent copy job became audio.
+    private static volatile String lastCopyId = null;
+    private static volatile long lastCopyAt = 0;
+    public static volatile boolean lastCopyWasAudio = false;
+
+    // Douyin copy entry: first copy saves video, copying the same
+    // video again within 2 minutes saves audio (same as X/Kuaishou/
+    // PiliPlus). Decided by resolved id — share tokens may differ
+    // between copies of the same video.
+    public static String runCopy(Context ctx, String shareUrl) throws Exception {
+        String id = resolveVideoId(shareUrl);
+        long now = System.currentTimeMillis();
+        boolean audio = id != null && id.equals(lastCopyId)
+                && now - lastCopyAt >= 2000 && now - lastCopyAt < 120000;
+        diag(ctx, "copy id=" + id + " mode=" + (audio ? "audio" : "video")
+                + " dt=" + (lastCopyId == null ? -1 : now - lastCopyAt));
+        lastCopyWasAudio = audio;
+        if (audio) {
+            lastCopyId = null;
+            return run(ctx, shareUrl);
+        }
+        lastCopyId = id;
+        lastCopyAt = now;
+        return runVideo(ctx, shareUrl);
+    }
+
     // Full job: resolve, fetch best source, download, enhance/remux, publish.
     // Toasts start/success itself; throws on failure (caller toasts/notifies).
     public static String run(Context ctx, String shareUrl) throws Exception {

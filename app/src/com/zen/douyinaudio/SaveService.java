@@ -86,7 +86,7 @@ public class SaveService extends Service {
                                     intent.getStringExtra("audioUrl"), url,
                                     ksAudio ? "ks_audio" : "ks_video",
                                     intent.getLongExtra("hookDt", -1))
-                            : video ? Saver.runVideo(getApplicationContext(), url)
+                            : video ? Saver.runCopy(getApplicationContext(), url)
                             : Saver.run(getApplicationContext(), url);
                     if (video) DouyinDiag.writeFromModule(
                             getApplicationContext(), "video saved: " + name);
@@ -94,7 +94,9 @@ public class SaveService extends Service {
                             getApplicationContext(), "saved: " + name);
                     if (biliVideo || biliAudio) BiliDiag.writeFromModule(
                             getApplicationContext(), "saved: " + name);
-                    notifyDone((video || xVideo || ksVideo || biliVideo)
+                    notifyDone((video && Saver.lastCopyWasAudio)
+                                    ? "音频已保存"
+                                    : (video || xVideo || ksVideo || biliVideo)
                                     ? (Saver.lastVideoGain > 1.01
                                             ? "视频已保存（音量已增强）" : "视频已保存")
                                     : "音频已保存", name,

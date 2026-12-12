@@ -121,12 +121,9 @@ public class MainHook implements IXposedHookLoadPackage {
         if (!DOUYIN_PKG.equals(lpparam.packageName)) return;
         if (!lpparam.packageName.equals(lpparam.processName)) return;
         XposedBridge.log(TAG + "loaded into process " + lpparam.processName);
-        // TEST 1.3-test1: share-panel 帮上热门 -> 保存视频 (isolated class).
-        try {
-            DouyinVideoHook.init(lpparam);
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + "douyin video init failed: " + t);
-        }
+        // 1.6: share-panel 保存视频 button removed (帮上热门 restored);
+        // Douyin uses copy-once-video / copy-again-audio like the
+        // other apps. Decision is service-side in Saver.runCopy.
 
         // Path 1: modern ClipboardManager.setPrimaryClip
         try {
@@ -388,15 +385,15 @@ public class MainHook implements IXposedHookLoadPackage {
         while (m.find()) {
             String u = m.group();
             if (u.contains("douyin.com")) {
-                int route = DouyinVideoHook.routeClipboard(u);
-                if (route == DouyinVideoHook.ROUTE_VIDEO) {
-                    DouyinVideoHook.diagUrl(u);
-                    onShareLink(ctx, u, true);
-                } else if (route == DouyinVideoHook.ROUTE_AUDIO) {
-                    onShareLink(ctx, u, false);
-                }
-                // ROUTE_IGNORE: duplicate clipboard event for the link
-                // just saved as video; never fall through to audio.
+                long now = System.currentTimeMillis();
+                // Clipboard hooks can multi-fire for one copy action;
+                // ignore the same URL again within 2s. A deliberate
+                // second copy after that means audio (Saver decides
+                // by resolved video id, tokens may differ per copy).
+                if (u.equals(lastUrl) && now - lastTime < 2000) break;
+                lastUrl = u;
+                lastTime = now;
+                onShareLink(ctx, u, true);
                 break;
             }
         }
@@ -408,12 +405,6 @@ public class MainHook implements IXposedHookLoadPackage {
     // so check that first and fall back to in-process saving (plus a one-time
     // "tap the Zen icon" hint) when stopped.
     private void onShareLink(final Context ctx, final String shareUrl, final boolean video) {
-        long now = System.currentTimeMillis();
-        if (!video) {
-            if (shareUrl.equals(lastUrl) && now - lastTime < 15000) return;
-            lastUrl = shareUrl;
-            lastTime = now;
-        }
         boolean stopped = false;
         try {
             android.content.pm.ApplicationInfo ai =
@@ -447,7 +438,7 @@ public class MainHook implements IXposedHookLoadPackage {
             @Override
             public void run() {
                 try {
-                    if (video) Saver.runVideo(ctx, shareUrl); else Saver.run(ctx, shareUrl);
+                    if (video) Saver.runCopy(ctx, shareUrl); else Saver.run(ctx, shareUrl);
                 } catch (Throwable e) {
                     XposedBridge.log(TAG + "job failed: " + e);
                     Saver.toast(ctx, video ? "视频保存失败：" + Saver.shortReason(e)
