@@ -40,6 +40,19 @@ public final class Saver {
     // Gain applied by the most recent video save (>1 = enhanced),
     // read by SaveService for the done notification.
     public static volatile double lastVideoGain = -1;
+    // Input analysis of the most recent enhanceAudio call (plan diag
+    // line, e.g. "loudness class=mixed rms=0.1800 ... gain=1.99"),
+    // and the input RMS, so callers can log in/out loudness.
+    public static volatile String lastLoudnessDiag = "";
+    public static volatile double lastInRms = -1;
+    // 1.5bug54: ground-truth counters for the Kuaishou verify line.
+    public static volatile long lastMuxAudioSamples = 0;
+    public static volatile long lastMuxVideoSamples = 0;
+    // 1.5bug58: which pts mode the last mux actually used — "preserve"
+    // (original B-frame pts) or "fallback" (monotonic +1). Read by the
+    // Kuaishou verify line so the diag proves which path ran.
+    public static volatile String lastMuxPtsMode = "?";
+    public static volatile long lastAudioRmsSamples = 0;
 
     // Full job: resolve, fetch best source, download, enhance/remux, publish.
     // Toasts start/success itself; throws on failure (caller toasts/notifies).
@@ -162,7 +175,7 @@ public final class Saver {
         }
     }
 
-    private static boolean hasVideoTrack(File f) {
+    static boolean hasVideoTrack(File f) {
         MediaExtractor ex = new MediaExtractor();
         try {
             ex.setDataSource(f.getAbsolutePath());
@@ -178,10 +191,156 @@ public final class Saver {
         }
     }
 
+    static boolean hasAudioTrack(File f) {
+        MediaExtractor ex = new MediaExtractor();
+        try {
+            ex.setDataSource(f.getAbsolutePath());
+            for (int i = 0; i < ex.getTrackCount(); i++) {
+                String mime = ex.getTrackFormat(i).getString(MediaFormat.KEY_MIME);
+                if (mime != null && mime.startsWith("audio/")) return true;
+            }
+            return false;
+        } catch (Throwable t) {
+            return false;
+        } finally {
+            ex.release();
+        }
+    }
+
+    // RMS of a file's audio track, decoded to PCM and measured with
+    // the same analyzer as enhanceAudio. -1 when there is no audio
+    // track or decoding fails. Used to verify a muxed video really
+    // carries the enhanced track (1.5bug53).
+    // 1.5bug61: audioRms is a verify-only measurement (KuaishouSave) —
+    // cap it at a 30s prefix instead of decoding whole tracks.
+    private static final long AUDIO_RMS_MAX_US = 30_000_000L;
+
+    static double audioRms(File f) {
+        MediaExtractor ex = new MediaExtractor();
+        MediaCodec decoder = null;
+        try {
+            ex.setDataSource(f.getAbsolutePath());
+            int track = -1;
+            MediaFormat srcFmt = null;
+            for (int i = 0; i < ex.getTrackCount(); i++) {
+                MediaFormat fmt = ex.getTrackFormat(i);
+                String mime = fmt.getString(MediaFormat.KEY_MIME);
+                if (mime != null && mime.startsWith("audio/")) {
+                    track = i;
+                    srcFmt = fmt;
+                    break;
+                }
+            }
+            if (track < 0) return -1;
+            ex.selectTrack(track);
+            String mime = srcFmt.getString(MediaFormat.KEY_MIME);
+            decoder = MediaCodec.createDecoderByType(mime);
+            decoder.configure(srcFmt, null, null, 0);
+            decoder.start();
+            int sampleRate = srcFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)
+                    ? srcFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) : 44100;
+            int channels = srcFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)
+                    ? srcFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) : 2;
+            Loudness.Analyzer analyzer = new Loudness.Analyzer();
+            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+            boolean inDone = false, outDone = false;
+            byte[] chunk = new byte[262144];
+            long decodedSamples = 0;
+            while (!outDone) {
+                if (!inDone) {
+                    int idx = decoder.dequeueInputBuffer(1000);
+                    if (idx >= 0) {
+                        ByteBuffer ib = decoder.getInputBuffer(idx);
+                        int sz = ex.readSampleData(ib, 0);
+                        if (sz < 0) {
+                            decoder.queueInputBuffer(idx, 0, 0, 0,
+                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                            inDone = true;
+                        } else if (ex.getSampleTime() > AUDIO_RMS_MAX_US) {
+                            // 1.5bug61: verify only needs a representative
+                            // prefix. Decoding a whole 4-minute track
+                            // twice per video save (loudAudio + muxed)
+                            // added tens of seconds to every save.
+                            decoder.queueInputBuffer(idx, 0, 0, 0,
+                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                            inDone = true;
+                        } else {
+                            decoder.queueInputBuffer(idx, 0, sz,
+                                    ex.getSampleTime(), 0);
+                            ex.advance();
+                        }
+                    }
+                }
+                int oidx = decoder.dequeueOutputBuffer(info, 1000);
+                if (oidx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    MediaFormat of = decoder.getOutputFormat();
+                    if (of.containsKey(MediaFormat.KEY_SAMPLE_RATE))
+                        sampleRate = of.getInteger(MediaFormat.KEY_SAMPLE_RATE);
+                    if (of.containsKey(MediaFormat.KEY_CHANNEL_COUNT))
+                        channels = of.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+                } else if (oidx >= 0) {
+                    ByteBuffer ob = decoder.getOutputBuffer(oidx);
+                    if (info.size > 0 && ob != null) {
+                        ob.position(info.offset);
+                        ob.limit(info.offset + info.size);
+                        int n = info.size;
+                        while (n > 0) {
+                            int r = Math.min(n, chunk.length);
+                            ob.get(chunk, 0, r);
+                            analyzer.addPcm(chunk, r, channels, sampleRate);
+                            decodedSamples += r / (2 * Math.max(1, channels));
+                            n -= r;
+                        }
+                    }
+                    decoder.releaseOutputBuffer(oidx, false);
+                    if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0)
+                        outDone = true;
+                }
+            }
+            // 1.5bug54: zero decoded samples is NOT a measured RMS of
+            // 0.0 (true silence) — it means the decode produced nothing
+            // (empty/silent track, bad csd, ...). Return -1 so the
+            // verify line cannot mistake it for a real measurement.
+            lastAudioRmsSamples = decodedSamples;
+            if (decodedSamples == 0) return -1;
+            return analyzer.finish().rms;
+        } catch (Throwable t) {
+            // 1.5bug61: log the reason — the verify lines have shown
+            // loudRms/outRms=-1.0 for days with no clue why.
+            XLog.log(TAG + "audioRms failed on " + f.getName() + ": " + t);
+            lastAudioRmsSamples = 0;
+            return -1;
+        } finally {
+            try {
+                if (decoder != null) {
+                    decoder.stop();
+                    decoder.release();
+                }
+            } catch (Throwable ignored) {
+            }
+            ex.release();
+        }
+    }
+
     // Original video track copied sample-for-sample + enhanced audio,
     // interleaved by PTS (same approach as Threads video save).
-    private static void muxVideoWithAudio(File original, File enhancedAudio,
+    static void muxVideoWithAudio(File original, File enhancedAudio,
                                           File out) throws Exception {
+        try {
+            muxVideoWithAudioImpl(original, enhancedAudio, out, true);
+            lastMuxPtsMode = "preserve";
+        } catch (Exception e) {
+            // Preserve-pts failed (muxer rejected out-of-order B-frame pts):
+            // fall back to the old monotonic behaviour rather than no file.
+            XLog.log(TAG + "mux preservePts failed, retry monotonic: " + e);
+            lastMuxPtsMode = "fallback";
+            if (out.exists()) out.delete();
+            muxVideoWithAudioImpl(original, enhancedAudio, out, false);
+        }
+    }
+
+    static void muxVideoWithAudioImpl(File original, File enhancedAudio,
+                                          File out, boolean preserveVideoPts) throws Exception {
         MediaExtractor vEx = new MediaExtractor();
         MediaExtractor aEx = new MediaExtractor();
         MediaMuxer muxer = null;
@@ -221,6 +380,8 @@ public final class Saver {
             ByteBuffer buffer = ByteBuffer.allocate(4 * 1024 * 1024);
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
             long written = 0;
+            long writtenVideo = 0, writtenAudio = 0;
+            long vBase = -1, aBase = -1, lastV = -1, lastA = -1;
             while (true) {
                 long vTime = vEx.getSampleTime();
                 long aTime = aEx.getSampleTime();
@@ -234,14 +395,32 @@ public final class Saver {
                 }
                 info.offset = 0;
                 info.size = size;
-                info.presentationTimeUs = src.getSampleTime();
+                long pts = src.getSampleTime();
+                if (takeVideo) {
+                    if (vBase < 0) vBase = pts; pts -= vBase;
+                    // HEVC/H.264 with B-frames delivers samples in decode
+                    // order, so pts runs backwards inside a GOP. Forcing
+                    // monotonic pts (lastV+1) collapses a whole GOP onto
+                    // one timestamp and the saved video stutters. Pass the
+                    // original pts through so the muxer can build correct
+                    // composition offsets; only force monotonic in fallback.
+                    if (!preserveVideoPts && pts <= lastV) pts = lastV + 1;
+                    lastV = pts;
+                }
+                else { if (aBase < 0) aBase = pts; pts -= aBase; if (pts <= lastA) pts = lastA + 1; lastA = pts; }
+                info.presentationTimeUs = pts;
                 info.flags = src.getSampleFlags();
                 muxer.writeSampleData(takeVideo ? outV : outA, buffer, info);
                 written++;
+                if (takeVideo) writtenVideo++; else writtenAudio++;
                 src.advance();
             }
+            lastMuxVideoSamples = writtenVideo;
+            lastMuxAudioSamples = writtenAudio;
             if (written == 0) throw new Exception("mux wrote no samples");
-            muxer.stop();
+            try { muxer.stop(); } catch (Throwable stopErr) {
+                XLog.log(TAG + "mux stop err, checking output: " + stopErr);
+            }
             started = false;
         } finally {
             if (muxer != null) {
@@ -580,7 +759,7 @@ public final class Saver {
         return name;
     }
 
-    private static void extractAudio(File video, File out) throws Exception {
+    static void extractAudio(File video, File out) throws Exception {
         MediaExtractor ex = new MediaExtractor();
         ex.setDataSource(video.getAbsolutePath());
         int audioTrack = -1;
@@ -624,7 +803,7 @@ public final class Saver {
     // Video save (aggressive=true, Zen rule 最大音量不破坏): enhance
     // unless already at the RMS 0.30 target (gain <= 1.01).
     // gainOut[0] receives the computed gain (-1 = no audio track).
-    private static boolean enhanceAudio(Context ctx, File video, File out,
+    static boolean enhanceAudio(Context ctx, File video, File out,
             double[] gainOut, boolean aggressive) throws Exception {
         MediaExtractor ex = new MediaExtractor();
         ex.setDataSource(video.getAbsolutePath());
@@ -663,7 +842,7 @@ public final class Saver {
         byte[] chunk = new byte[262144];
         while (!outDone) {
             if (!inDone) {
-                int idx = decoder.dequeueInputBuffer(10000);
+                int idx = decoder.dequeueInputBuffer(1000);
                 if (idx >= 0) {
                     ByteBuffer ib = decoder.getInputBuffer(idx);
                     int sz = ex.readSampleData(ib, 0);
@@ -677,7 +856,7 @@ public final class Saver {
                     }
                 }
             }
-            int oidx = decoder.dequeueOutputBuffer(info, 10000);
+            int oidx = decoder.dequeueOutputBuffer(info, 1000);
             if (oidx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                 MediaFormat of = decoder.getOutputFormat();
                 if (of.containsKey(MediaFormat.KEY_SAMPLE_RATE))
@@ -711,6 +890,8 @@ public final class Saver {
         Loudness.Plan plan = analyzer.finish();
         double gain = plan.gain;
         XLog.log(TAG + plan.diag());
+        lastLoudnessDiag = plan.diag();
+        lastInRms = plan.rms;
         if (gainOut != null) gainOut[0] = gain;
         if (totalSamples == 0 || plan.skip) {
             pcmFile.delete();
@@ -724,24 +905,25 @@ public final class Saver {
         outFmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 262144);
         MediaCodec encoder = MediaCodec.createEncoderByType("audio/mp4a-latm");
         encoder.configure(outFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-        MediaMuxer muxer = new MediaMuxer(out.getAbsolutePath(),
-                MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+        File adtsFile = new File(ctx.getCacheDir(), "dy_aac_" + System.currentTimeMillis() + ".aac");
+        FileOutputStream adtsOut = new FileOutputStream(adtsFile);
         encoder.start();
         FileInputStream fis = new FileInputStream(pcmFile);
-        boolean inDone2 = false, outDone2 = false, muxerStarted = false;
-        int outTrack = -1;
+        boolean inDone2 = false, outDone2 = false;
         long framesQueued = 0;
-        byte[] inChunk = new byte[16384];
+        byte[] inChunk = new byte[65536];
+        int[] freqTable = {96000,88200,64000,48000,44100,32000,24000,22050,16000,12000,11025,8000,7350};
+        int freqIdx = 4;
+        for (int i = 0; i < freqTable.length; i++) if (freqTable[i] == sampleRate) freqIdx = i;
         while (!outDone2) {
             if (!inDone2) {
-                int idx = encoder.dequeueInputBuffer(10000);
+                int idx = encoder.dequeueInputBuffer(1000);
                 if (idx >= 0) {
                     ByteBuffer ib = encoder.getInputBuffer(idx);
                     int want = Math.min(inChunk.length, ib.remaining());
                     int rd = fis.read(inChunk, 0, want);
                     if (rd < 0) {
-                        encoder.queueInputBuffer(idx, 0, 0, 0,
-                                MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                        encoder.queueInputBuffer(idx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
                         inDone2 = true;
                     } else {
                         Loudness.apply(inChunk, rd, plan);
@@ -753,29 +935,84 @@ public final class Saver {
                     }
                 }
             }
-            int oidx = encoder.dequeueOutputBuffer(info, 10000);
+            int oidx = encoder.dequeueOutputBuffer(info, 1000);
             if (oidx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                outTrack = muxer.addTrack(encoder.getOutputFormat());
-                muxer.start();
-                muxerStarted = true;
             } else if (oidx >= 0) {
-                ByteBuffer ob = encoder.getOutputBuffer(oidx);
-                if (info.size > 0 && muxerStarted && ob != null) {
-                    ob.position(info.offset);
-                    ob.limit(info.offset + info.size);
-                    muxer.writeSampleData(outTrack, ob, info);
+                if ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+                    // 1.5bug56: the AAC encoder's first output buffer
+                    // carries the AudioSpecificConfig (2 bytes, e.g.
+                    // 0x12 0x10 for LC/44.1k/stereo), NOT an audio
+                    // frame. Writing it as an ADTS frame put a 9-byte
+                    // corrupt first "frame" in every enhanced file —
+                    // ffmpeg: "Input buffer exhausted before END
+                    // element found"; on-phone MediaCodec decoding of
+                    // the enhanced file then returned zero samples
+                    // (loudRms/outRms -1), so the saved video could
+                    // not be verified as enhanced. Skip codec-config
+                    // buffers entirely; they are not audio.
+                    encoder.releaseOutputBuffer(oidx, false);
+                } else {
+                    ByteBuffer ob = encoder.getOutputBuffer(oidx);
+                    if (info.size > 0 && ob != null) {
+                        byte[] frame = new byte[info.size];
+                        ob.position(info.offset); ob.limit(info.offset + info.size); ob.get(frame);
+                        int len = frame.length + 7;
+                        byte[] hdr = new byte[7];
+                        hdr[0] = (byte)0xFF; hdr[1] = (byte)0xF1;
+                        hdr[2] = (byte)(((2 - 1) << 6) | (freqIdx << 2) | (channels >> 2));
+                        hdr[3] = (byte)(((channels & 3) << 6) | (len >> 11));
+                        hdr[4] = (byte)((len >> 3) & 0xFF);
+                        hdr[5] = (byte)(((len & 7) << 5) | 0x1F);
+                        hdr[6] = (byte)0xFC;
+                        adtsOut.write(hdr); adtsOut.write(frame);
+                    }
+                    encoder.releaseOutputBuffer(oidx, false);
+                    if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) outDone2 = true;
                 }
-                encoder.releaseOutputBuffer(oidx, false);
-                if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) outDone2 = true;
             }
         }
         fis.close();
-        encoder.stop();
-        encoder.release();
-        if (muxerStarted) muxer.stop();
-        muxer.release();
+        try { encoder.stop(); } catch (Throwable e) { XLog.log(TAG + "enhance encoder stop err: " + e); }
+        try { encoder.release(); } catch (Throwable ignored) {}
+        adtsOut.close();
         pcmFile.delete();
-        return muxerStarted && out.length() > 0;
+        if (adtsFile.length() == 0) return false;
+        // Remux ADTS -> MP4 by sample copy (no encoder muxer).
+        try {
+            MediaExtractor rex = new MediaExtractor();
+            rex.setDataSource(adtsFile.getAbsolutePath());
+            int rTrack = -1; MediaFormat rFmt = null;
+            for (int i = 0; i < rex.getTrackCount(); i++) {
+                MediaFormat f = rex.getTrackFormat(i);
+                if (f.getString(MediaFormat.KEY_MIME) != null && f.getString(MediaFormat.KEY_MIME).startsWith("audio/")) { rTrack = i; rFmt = f; break; }
+            }
+            if (rTrack < 0) throw new Exception("adts no audio track");
+            rex.selectTrack(rTrack);
+            MediaMuxer muxer = new MediaMuxer(out.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+            int outTrack = muxer.addTrack(rFmt);
+            muxer.start();
+            ByteBuffer buf = ByteBuffer.allocate(1024 * 1024);
+            MediaCodec.BufferInfo bi = new MediaCodec.BufferInfo();
+            long base = -1, last = -1;
+            while (true) {
+                int sz = rex.readSampleData(buf, 0);
+                if (sz < 0) break;
+                long pts = rex.getSampleTime();
+                if (base < 0) base = pts; pts -= base; if (pts <= last) pts = last + 1; last = pts;
+                bi.offset = 0; bi.size = sz; bi.presentationTimeUs = pts; bi.flags = rex.getSampleFlags();
+                muxer.writeSampleData(outTrack, buf, bi);
+                rex.advance();
+            }
+            try { muxer.stop(); } catch (Throwable e) { XLog.log(TAG + "remux mux stop err: " + e); }
+            try { muxer.release(); } catch (Throwable ignored) {}
+            rex.release();
+        } catch (Throwable t) {
+            XLog.log(TAG + "remux err: " + t);
+            // Fall back to ADTS itself so the audio is at least playable.
+            try { java.nio.file.Files.copy(adtsFile.toPath(), out.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING); } catch (Throwable ignored) {}
+        }
+        adtsFile.delete();
+        return out.length() > 0;
     }
 
     public static void toast(final Context ctx, final String msg) {

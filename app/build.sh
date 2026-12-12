@@ -28,7 +28,10 @@ if [ ! -f debug.keystore ]; then
     -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
     -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
 fi
+# unique output name every build (same-name APK downloads fail on Zen's phone)
+VN=$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' AndroidManifest.xml | head -1)
+OUT="build/Zen-${VN}-$(date +%Y%m%d-%H%M%S).apk"
 $BT/apksigner sign --ks debug.keystore --ks-pass pass:android --key-pass pass:android \
-  --out build/Zen-1.4-20261210-0652.apk build/aligned.apk
-$BT/apksigner verify --print-certs build/Zen-1.4-20261210-0652.apk | head -2
-ls -la build/Zen-1.4-20261210-0652.apk
+  --out "$OUT" build/aligned.apk
+$BT/apksigner verify --print-certs "$OUT" | head -2
+ls -la "$OUT"

@@ -1,7 +1,9 @@
-# Zen — 抖音 / 小红书
+# Zen — 抖音 / 小红书 / 快手
 Threads / Instagram / Facebook
+X / PiliPlus
 
-一个 LSPosed 模块，五个用途：
+一个专注视频音频的模块。
+一个 LSPosed 模块，八个用途：
 
 - **抖音**：复制链接存音频；
   分享面板「保存视频」存无水印视频。
@@ -16,11 +18,24 @@ Threads / Instagram / Facebook
   音量自动增强。
 - **Facebook**：「保存视频」「保存音频」
   无水印，音量自动增强。
+- **X**：过滤广告；
+  复制链接存视频，
+  再复制一次存音频。
+  音量自动增强。
+- **快手**：复制链接存视频，
+  再复制一次存音频。
+  普通版、极速版都支持，
+  音量自动增强。
+- **PiliPlus**：复制链接存视频，
+  再复制一次存音频。
+  登录后可存 1080P，
+  音量自动增强。
 
 An LSPosed module for Douyin (TikTok CN),
-Xiaohongshu, Threads, Instagram and Facebook:
+Xiaohongshu, Kuaishou, Threads, Instagram,
+Facebook, X and PiliPlus:
 save audio and video with loudness enhancement,
-and filter Threads and Instagram feed ads.
+and filter feed ads where supported.
 
 ## 说明
 
@@ -30,7 +45,10 @@ and filter Threads and Instagram feed ads.
   + 小红书 9.57.0 Google Play 版
   + Threads 457.0.0.57.74
   + Instagram 457.0.0.55.73
-  + Facebook 589.0.0.103.55。
+  + Facebook 589.0.0.103.55
+  + X 12.50.0-prod.01
+  + 快手 14.11.20（普通版 / 极速版）
+  + PiliPlus 1.1.3。
   顺手公开出来，仅供学习交流。
 - **只保证在作者的手机上能跑**：其他机型、系统或抖音版本未做测试，用不了属于正常情况；作者没有你的设备，无法远程修复，请勿催更或要求适配。
 - **随缘更新**：不保证维护，提 Issue 不保证回复。
@@ -100,12 +118,50 @@ and filter Threads and Instagram feed ads.
 - **自动适配版本**：运行时按特征现找挂钩点
   不锁死 Facebook 版本
 
+### X 部分
+
+- **过滤广告**：广告、推广帖子都拦
+- **保存视频**：复制视频链接
+  视频存到 **Movies/X**
+- **保存音频**：两分钟内
+  再复制同一链接
+  音频存到 **音乐 / X**
+- **音量增强**：视频、音频都自动增强
+  不破坏音质，音量拉到最大
+  本来就响的原样保存
+
+### 快手部分
+
+- **保存视频**：复制视频链接
+  视频存到 **Movies/Kuaishou**
+- **保存音频**：两分钟内
+  再复制同一链接
+  音频存到 **音乐 / Kuaishou**
+- **双版本**：普通版、极速版都支持
+- **音量增强**：视频、音频都自动增强
+  不破坏音质，音量拉到最大
+  本来就响的原样保存
+
+### PiliPlus 部分
+
+- **保存视频**：复制视频链接
+  视频存到 **Movies/Bilibili**
+- **保存音频**：两分钟内
+  再复制同一链接
+  音频存到 **音乐 / Bilibili**
+- **画质**：登录后最高 1080P
+  未登录最高 720P
+- **音量增强**：视频、音频都自动增强
+  不破坏音质，音量拉到最大
+  本来就响的原样保存
+
 ## 安装
 
 1. 安装 APK
 2. 在 LSPosed 中启用本模块，
    作用域按需勾选 **抖音**、**小红书**、
-   **Threads**、**Instagram**、**Facebook**
+   **Threads**、**Instagram**、**Facebook**、
+   **X**、**快手**、**快手极速版**、**PiliPlus**
 3. **点一次桌面上的 Zen 图标**（看到「已激活」页面即可）——这一步不能省：未启动过的应用处于系统「已停止」状态，后台服务会被系统拒绝启动
 4. **国产 ROM 必看**：到 系统设置 → 应用管理 → Zen，打开 **自启动**，并把 **省电策略 / 电池优化** 设为 **无限制**。系统更新或模块更新后若保存突然失效，先检查这一项
 5. 强行停止一次相关 App，
@@ -128,6 +184,15 @@ Instagram：直接刷信息流，广告会被过滤。
 Facebook：视频帖子点菜单「保存视频」存视频，
 点「保存音频」存音频。
 
+X：复制视频链接存视频，
+两分钟内再复制同一链接存音频。
+
+快手：复制视频链接存视频，
+两分钟内再复制同一链接存音频。
+
+PiliPlus：复制视频链接存视频，
+两分钟内再复制同一链接存音频。
+
 ## 环境要求
 
 - Android 10（已在 Android 10 + LSPosed API 102 上实测；理论上支持 Android 6.0+）
@@ -137,6 +202,9 @@ Facebook：视频帖子点菜单「保存视频」存视频，
 - Threads 457.0.0.57.74（作用域包名 `com.instagram.barcelona`；自动适配，不锁版本）
 - Instagram 457.0.0.55.73（作用域包名 `com.instagram.android`；自动适配，不锁版本）
 - Facebook 589.0.0.103.55（作用域包名 `com.facebook.katana`；自动适配，不锁版本）
+- X 12.50.0-prod.01（作用域包名 `com.twitter.android`）
+- 快手 14.11.20（作用域包名 `com.smile.gifmaker` / `com.kuaishou.nebula`）
+- PiliPlus 1.1.3（作用域包名 `com.example.piliplus`）
 
 ## 工作原理
 
@@ -161,6 +229,19 @@ Facebook 部分：「保存视频」取视频地址
 下载并增强音量，
 「保存音频」提取音频并增强音量。
 
+X 部分：复制链接后按状态 ID
+解析视频地址，
+下载并增强音量。
+
+快手部分：复制链接后按视频 ID
+绑定当前视频，
+下载并增强音量。
+
+PiliPlus 部分：复制链接后
+经 Bilibili 接口取播放地址，
+登录状态下最高 1080P，
+下载并增强音量。
+
 ## 构建
 
 无 Gradle，只需 JDK 17 + Android SDK（platform android-30、build-tools 30.0.3）：
@@ -175,12 +256,11 @@ bash build.sh   # 产物 build/Zen.apk
 ## 免责声明
 
 1. **无隶属关系**：本项目与抖音（Douyin）、
-   小红书（Xiaohongshu）、Threads、
-   Instagram、Facebook 及其运营方
+   小红书（Xiaohongshu）、快手（Kuaishou）、
+   Threads、Instagram、Facebook、
+   X、Bilibili、PiliPlus 及其运营方
    均无任何隶属、授权、赞助或合作关系；
-   文中提及的「抖音 / Douyin」
-   「小红书 / Xiaohongshu」「Threads」
-   「Instagram」「Facebook」名称
+   文中提及的各应用名称
    仅为描述性引用，
    相关商标归其权利方所有。
 2. **本地运行、不分发内容**：本模块仅在使用者自己的设备上本地运行，本项目不托管、不存储、不分发任何音频或视频内容。解析环节经由第三方公开接口完成，接口的可用性与合规性由相应服务提供方负责。

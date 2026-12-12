@@ -46,7 +46,13 @@ public class SaveService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         final String url = intent == null ? null : intent.getStringExtra("url");
         final boolean video = intent != null && "video".equals(intent.getStringExtra("mode"));
-        if (url == null) {
+        final boolean xVideo = intent != null && "x_video".equals(intent.getStringExtra("mode"));
+        final boolean xAudio = intent != null && "x_audio".equals(intent.getStringExtra("mode"));
+        final boolean ksVideo = intent != null && "ks_video".equals(intent.getStringExtra("mode"));
+        final boolean ksAudio = intent != null && "ks_audio".equals(intent.getStringExtra("mode"));
+        final boolean biliVideo = intent != null && "bili_video".equals(intent.getStringExtra("mode"));
+        final boolean biliAudio = intent != null && "bili_audio".equals(intent.getStringExtra("mode"));
+        if (url == null && !ksVideo && !ksAudio && !biliVideo && !biliAudio) {
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -54,7 +60,7 @@ public class SaveService extends Service {
             active++;
         }
         try {
-            startForeground(FG_ID, buildNotif("Zen", video ? "正在保存视频…" : "正在保存音频…",
+            startForeground(FG_ID, buildNotif("Zen", (video || xVideo || ksVideo || biliVideo) ? "正在保存视频…" : "正在保存音频…",
                     android.R.drawable.stat_sys_download, true));
         } catch (Throwable t) {
             XLog.log("DyAudio: startForeground failed: " + t);
@@ -64,11 +70,31 @@ public class SaveService extends Service {
             @Override
             public void run() {
                 try {
-                    String name = video ? Saver.runVideo(getApplicationContext(), url)
+                    String name = xAudio ? XSave.runAudio(getApplicationContext(), url)
+                            : xVideo ? XSave.run(getApplicationContext(), url)
+                            : (biliAudio || biliVideo) ? BiliSave.run(getApplicationContext(),
+                                    intent.getStringExtra("bvid"),
+                                    intent.getStringExtra("aid"),
+                                    url != null && url.length() > 0 ? url : null,
+                                    intent.getIntExtra("page", 1),
+                                    biliAudio ? "bili_audio" : "bili_video",
+                                    intent.getLongExtra("hookDt", -1),
+                                    intent.getStringExtra("cookie"))
+                            : (ksAudio || ksVideo) ? KuaishouSave.run(getApplicationContext(),
+                                    intent.getStringExtra("photoId"),
+                                    intent.getStringExtra("videoUrl"),
+                                    intent.getStringExtra("audioUrl"), url,
+                                    ksAudio ? "ks_audio" : "ks_video",
+                                    intent.getLongExtra("hookDt", -1))
+                            : video ? Saver.runVideo(getApplicationContext(), url)
                             : Saver.run(getApplicationContext(), url);
                     if (video) DouyinDiag.writeFromModule(
                             getApplicationContext(), "video saved: " + name);
-                    notifyDone(video
+                    if (ksVideo || ksAudio) KuaishouDiag.writeFromModule(
+                            getApplicationContext(), "saved: " + name);
+                    if (biliVideo || biliAudio) BiliDiag.writeFromModule(
+                            getApplicationContext(), "saved: " + name);
+                    notifyDone((video || xVideo || ksVideo || biliVideo)
                                     ? (Saver.lastVideoGain > 1.01
                                             ? "视频已保存（音量已增强）" : "视频已保存")
                                     : "音频已保存", name,
@@ -78,10 +104,14 @@ public class SaveService extends Service {
                     if (video) DouyinDiag.writeFromModule(
                             getApplicationContext(),
                             "video save FAILED: " + t);
-                    Saver.toast(getApplicationContext(), video
+                    if (ksVideo || ksAudio) KuaishouDiag.writeFromModule(
+                            getApplicationContext(), "save FAILED: " + t);
+                    if (biliVideo || biliAudio) BiliDiag.writeFromModule(
+                            getApplicationContext(), "save FAILED: " + t);
+                    Saver.toast(getApplicationContext(), (video || xVideo || ksVideo || biliVideo)
                             ? "视频保存失败：" + Saver.shortReason(t)
-                            : "音频保存失败，看LSPosed日志");
-                    notifyDone(video ? "视频保存失败" : "音频保存失败", String.valueOf(t),
+                            : "音频保存失败：" + Saver.shortReason(t));
+                    notifyDone((video || xVideo || ksVideo || biliVideo) ? "视频保存失败" : "音频保存失败", String.valueOf(t),
                             android.R.drawable.stat_notify_error);
                 } finally {
                     boolean last;

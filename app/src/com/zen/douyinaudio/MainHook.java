@@ -74,6 +74,50 @@ public class MainHook implements IXposedHookLoadPackage {
             }
             return;
         }
+        // X: fully isolated branch, added 2026-12-10 (1.5bug1).
+        if ("com.twitter.android".equals(lpparam.packageName)) {
+            try {
+                XHook.init(lpparam);
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + "x init failed: " + t);
+            }
+            return;
+        }
+        // Kuaishou: fully isolated branch, added 2026-12-11 (1.6bug1).
+        if ("com.smile.gifmaker".equals(lpparam.packageName)) {
+            try {
+                KuaishouHook.init(lpparam);
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + "kuaishou init failed: " + t);
+            }
+            return;
+        }
+        // Kuaishou Lite (极速版): same KuaishouHook, added 2026-12-12
+        // (1.5bug59). Same codebase/class names as the full app; the
+        // hook is defensive (install errors go to the diag), and the
+        // "hook ver" line carries the flavor so the phone proves it.
+        if ("com.kuaishou.nebula".equals(lpparam.packageName)) {
+            try {
+                KuaishouHook.init(lpparam);
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + "kuaishou-lite init failed: " + t);
+            }
+            return;
+        }
+        // Bilibili via PiliBro (Flutter third-party client): isolated
+        // branch, added 2026-12-12 (1.5bug67). Clipboard copy-link
+        // trigger only; no client internals are hooked. PiliPlus
+        // (com.example.piliplus) added 1.5bug69 — Zen switched to it
+        // because it plays normally where PiliBro hit CDN failures.
+        if ("org.BroTech.gege.pilibro".equals(lpparam.packageName)
+                || "com.example.piliplus".equals(lpparam.packageName)) {
+            try {
+                BiliHook.init(lpparam);
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + "bilibili init failed: " + t);
+            }
+            return;
+        }
         if (!DOUYIN_PKG.equals(lpparam.packageName)) return;
         if (!lpparam.packageName.equals(lpparam.processName)) return;
         XposedBridge.log(TAG + "loaded into process " + lpparam.processName);

@@ -44,7 +44,7 @@ final class Loudness {
             // audio) does not just slam peaks into the limiter.
             double knee = "voice".equals(kind) ? 0.50
                     : "mixed".equals(kind) ? 0.60 : 0.70;
-            double ratio = "voice".equals(kind) ? 0.65 : 0.75;
+            double ratio = "voice".equals(kind) ? 0.40 : 0.45;
             if (a > knee) {
                 v = Math.signum(v) * (knee + (a - knee) * ratio);
                 a = Math.abs(v);
@@ -52,9 +52,15 @@ final class Loudness {
             // Final stage: soft-knee tanh limiter whose asymptote
             // is the 0.89 hard ceiling. Nothing after this may add
             // gain; apply() also clamps the quantized PCM sample.
-            if (a > 0.80) {
+            // (1.5bug53: the ceiling was 0.75 in code while the
+            // comment always said 0.89 — already-loud clips lost
+            // peak level, e.g. a Kuaishou clip peaking at 1.0 came
+            // out peaking at 0.75, so the loud passages sounded no
+            // louder despite a real +4.5 dB RMS lift. 0.89 restores
+            // the documented ceiling; still no hard clipping.)
+            if (a > 0.65) {
                 v = Math.signum(v)
-                        * (0.80 + 0.09 * Math.tanh((a - 0.80) / 0.09));
+                        * (0.65 + 0.24 * Math.tanh((a - 0.65) / 0.24));
             }
             if (v > 0.89) v = 0.89;
             if (v < -0.89) v = -0.89;
@@ -197,7 +203,26 @@ final class Loudness {
             // result still lands near target. The 1.30x floor means
             // even already-loud audio is audibly lifted (through
             // compression+limiter, never hard clipping).
-            double comp = "voice".equals(p.kind) ? 1.12
+            // 1.5bug56: voice comp 1.12 -> 1.35. Measured on a real
+            // Kuaishou voice clip (inRms 0.1627, target 0.32): gain
+            // 2.20 realised RMS 0.269, not 0.32 — compression +
+            // limiter eat ~16% of the lift, and the peak actually
+            // fell (0.99 -> 0.91), so Zen heard no difference. A
+            // bit-exact simulation of Plan.process() (validated
+            // against the phone's saved file: gain 2.20 -> RMS
+            // 0.272 sim vs 0.269 measured) shows comp 1.35 gives
+            // gain ~2.66, realised RMS ~0.305, peak 0.889 pre-AAC
+            // — inside the 0.28-0.32 band, still under the 0.89
+            // ceiling. Music/mixed comps unchanged.
+            // 1.5bug62 (REJECTED by Zen 2026-12-12 11:02, reverted):
+            // raising music comp 1.05 -> 1.40 and mixed 1.08 -> 1.35
+            // would lift an already-loud Lite music clip (rms 0.2558)
+            // from +3.10 dB to +4.98 dB, but loudness is shared by
+            // every app and Zen said the others are already tuned
+            // well ("那算了，就这么用吧，本来别的都调好了"). Keep
+            // music 1.05 / mixed 1.08; do not re-raise without his
+            // explicit say-so. bug61 is the build to use.
+            double comp = "voice".equals(p.kind) ? 1.35
                     : "mixed".equals(p.kind) ? 1.08 : 1.05;
             p.gain = Math.min(Math.max(p.target / p.rms * comp, 1.30), 10.0);
             p.skip = false;
@@ -213,6 +238,8 @@ final class Loudness {
             int o = (int) Math.round(v * 32767);
             // Quantized hard ceiling: floor(0.89 * 32767) = 29162,
             // so every PCM sample handed to AAC is <= 0.89.
+            // (1.5bug53: was 24575 = 0.75, contradicting this
+            // comment; aligned to the documented 0.89.)
             if (o > 29162) o = 29162;
             if (o < -29162) o = -29162;
             buf[i] = (byte) (o & 0xff);

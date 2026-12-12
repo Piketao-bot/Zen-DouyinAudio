@@ -14,6 +14,8 @@ public class DiagReceiver extends BroadcastReceiver {
         final String line = intent.getStringExtra("line");
         final boolean ig = "instagram".equals(intent.getStringExtra("target"));
         final boolean fb = "facebook".equals(intent.getStringExtra("target"));
+        final boolean ks = "kuaishou".equals(intent.getStringExtra("target"));
+        final boolean bili = "bilibili".equals(intent.getStringExtra("target"));
         if (line == null) return;
         final PendingResult pending = goAsync();
         final Context app = context.getApplicationContext();
@@ -21,7 +23,9 @@ public class DiagReceiver extends BroadcastReceiver {
             @Override
             public void run() {
                 try {
-                    if (fb) FacebookDiag.writeFromModule(app, line);
+                    if (ks) KuaishouDiag.writeFromModule(app, line);
+                    else if (bili) BiliDiag.writeFromModule(app, line);
+                    else if (fb) FacebookDiag.writeFromModule(app, line);
                     else if (ig) InstagramDiag.writeFromModule(app, line);
                     else DouyinDiag.writeFromModule(app, line);
                 } catch (Throwable t) {

@@ -6,5 +6,10 @@
         <item>com.instagram.barcelona</item>
         <item>com.instagram.android</item>
         <item>com.facebook.katana</item>
+            <item>com.twitter.android</item>
+        <item>com.smile.gifmaker</item>
+        <item>com.kuaishou.nebula</item>
+        <item>org.BroTech.gege.pilibro</item>
+        <item>com.example.piliplus</item>
     </string-array>
 </resources>
