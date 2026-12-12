@@ -1,6 +1,4 @@
-# Zen — 抖音 / 小红书 / 快手
-Threads / Instagram / Facebook
-X / PiliPlus
+# Zen
 
 一个专注视频音频的模块。
 一个 LSPosed 模块，八个用途：
