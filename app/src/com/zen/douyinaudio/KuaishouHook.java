@@ -95,6 +95,8 @@ hookClipboardInterceptor(lpparam);
 hookSystemClipboard(lpparam);
 hookToast();
 hookCopyBanner();
+hookPromoLabel();
+hookProgressPill();
 }
 
 // ---- Cached reflection (1.5bug55) --------------------------------------
@@ -161,10 +163,25 @@ if (n <= 5) KuaishouDiag.send(currentContext(), "feed call#" + n + " noargs");
 return;
 }
 Object json = jCall(param.args[0], "getAsJsonObject");
-if (json == null) {
-if (n <= 5) KuaishouDiag.send(currentContext(), "feed call#" + n + " nojson");
+if (json == null && param.args[0] != null
+&& param.args[0].getClass().getName().contains("JsonObject")) {
+json = param.args[0];
+}
+if (n <= 5) KuaishouDiag.send(currentContext(), "feed call#" + n
++ " arg=" + (param.args[0]==null?"null":param.args[0].getClass().getName())
++ " result=" + (param.getResult()==null?"null":param.getResult().getClass().getName())
++ " json=" + (json!=null)
++ " keys=" + jsonKeys(json)
++ " mAd=" + (fieldVal(param.getResult(), "mAd") != null));
+// 1.6bug50: Lite promo ads leaked because json parse failed
+// (diag: every feed call nojson) so the ad filter never ran.
+// Check the deserialized result itself, json or not.
+if (param.getResult() != null && isAdResult(param.getResult())) {
+param.setResult(null);
+KuaishouDiag.send(currentContext(), "ad dropped (result) call#" + n);
 return;
 }
+if (json == null) return;
 String photoId = jsonLongStr(json, "photo_id");
 if (n <= 5 || n % 50 == 0) {
 KuaishouDiag.send(currentContext(), "feed call#" + n
@@ -221,7 +238,7 @@ long type = jsonLong(json, "type", -1);
 // is no "ad" object — skip the PhotoType enum + isAd() reflection
 // entirely. That reflection ran on every feed item on the feed/UI
 // thread and was a large part of the lag.
-if (type == 1) return false;
+// 1.6bug50: promo videos are type 1 too; do not bypass isAd.
 // Marker 2: PhotoType name for the item's type int (cached Method).
 if (type >= 0) {
 try {
@@ -252,6 +269,134 @@ if (Boolean.TRUE.equals(v)) return true;
 } catch (Throwable ignored) {}
 }
 } catch (Throwable ignored) {}
+return false;
+}
+
+
+// 1.6bug51: diag 20:28 proved bug50 never fired: 150 feed calls,
+// no ad dropped, json keys photo_id/main_mv_urls/ad/type all absent.
+// Dex check (Lite 14.11.30 classes11): VideoFeed/ImageFeed have NO
+// isAd()/getAdvertisement()/getPhotoType() methods at all — only a
+// field mAd (PhotoAdvertisementPlaceHolder). PromotionCardFeed has
+// mPromotionCardModel. QPhoto (player layer) has getAdvertisement().
+// So check the fields directly.
+private static volatile int adDropped = 0;
+
+private static Object fieldVal(Object o, String name) {
+if (o == null) return null;
+try {
+Field f = findField(o.getClass(), name);
+if (f == null) return null;
+f.setAccessible(true);
+return f.get(o);
+} catch (Throwable t) {
+return null;
+}
+}
+
+private static String jsonKeys(Object json) {
+if (json == null) return "null";
+try {
+Method m = json.getClass().getMethod("keySet");
+Object ks = m.invoke(json);
+String s = String.valueOf(ks);
+return s.length() > 300 ? s.substring(0, 300) : s;
+} catch (Throwable t) {
+return "err:" + t;
+}
+}
+
+private static boolean isAdResult(Object result) {
+try {
+if (fieldVal(result, "mAd") != null) return true;
+if (fieldVal(result, "mPromotionCardModel") != null) return true;
+String cn = result.getClass().getSimpleName();
+if (cn.contains("Promotion") || cn.contains("Advertisement")) return true;
+try {
+Method m = result.getClass().getMethod("isAd");
+if (Boolean.TRUE.equals(m.invoke(result))) return true;
+} catch (Throwable ignored) {}
+try {
+Method m = result.getClass().getMethod("getKIsAd");
+Object v = m.invoke(result);
+if (Boolean.TRUE.equals(v)) return true;
+} catch (Throwable ignored) {}
+try {
+Method m = result.getClass().getMethod("getAdvertisement");
+if (m.invoke(result) != null) return true;
+} catch (Throwable ignored) {}
+try {
+Method m = result.getClass().getMethod("getPhotoType");
+Object en = m.invoke(result);
+if (en instanceof Enum) {
+String name = ((Enum<?>) en).name();
+if (name.startsWith("AD") || name.contains("MERCHANT")
+|| name.contains("COMMODITY") || name.contains("PROMOT"))
+return true;
+}
+} catch (Throwable ignored) {}
+} catch (Throwable ignored) {}
+return false;
+}
+
+// 1.6bug50 view-layer fallback: exact promo label on screen ->
+// jump the vertical pager one page. Only exact short labels,
+// throttled, and only when the label is actually visible.
+private static volatile long lastAdSkip = 0;
+private static void hookPromoLabel() {
+try {
+XposedHelpers.findAndHookMethod(TextView.class, "setText",
+CharSequence.class, TextView.BufferType.class, new XC_MethodHook() {
+@Override protected void afterHookedMethod(MethodHookParam param) {
+try {
+if (param.args.length == 0 || !(param.args[0] instanceof CharSequence)) return;
+String t = param.args[0].toString().trim();
+// 1.6bug51: exact match never fired in diag; label may carry
+// suffixes. Short text starting with promo words only, and
+// log what was seen so a miss is diagnosable.
+if (t.length() > 8) return;
+if (!t.startsWith("推广") && !t.startsWith("广告")
+&& !t.startsWith("赞助")) return;
+KuaishouDiag.send(currentContext(), "promo label seen text=" + t);
+final TextView tv = (TextView) param.thisObject;
+tv.postDelayed(new Runnable() {
+@Override public void run() {
+try {
+if (!tv.isShown()) return;
+long now = System.currentTimeMillis();
+if (now - lastAdSkip < 3000) return;
+lastAdSkip = now;
+View root = tv.getRootView();
+boolean jumped = jumpPager(root, 0);
+KuaishouDiag.send(currentContext(),
+"promo label skip jumped=" + jumped);
+} catch (Throwable ignored) {}
+}
+}, 300);
+} catch (Throwable ignored) {}
+}
+});
+} catch (Throwable ignored) {}
+}
+
+private static boolean jumpPager(View v, int depth) {
+if (v == null || depth > 12) return false;
+String cn = v.getClass().getName();
+if ((cn.contains("RecyclerView") || cn.contains("ViewPager"))
+&& v.getHeight() > 1000) {
+try {
+Method m = v.getClass().getMethod("smoothScrollBy", int.class, int.class);
+m.invoke(v, 0, v.getHeight());
+return true;
+} catch (Throwable ignored) {}
+try { v.scrollBy(0, v.getHeight()); return true; }
+catch (Throwable ignored) {}
+}
+if (v instanceof ViewGroup) {
+ViewGroup g = (ViewGroup) v;
+for (int i = 0; i < g.getChildCount(); i++)
+if (jumpPager(g.getChildAt(i), depth + 1)) return true;
+}
 return false;
 }
 
@@ -555,7 +700,7 @@ try {
 // here instead, once, where context is available.
 if (!verLogged) {
 verLogged = true;
-KuaishouDiag.send(currentContext(), "hook ver 1.5 " + flavor);
+KuaishouDiag.send(currentContext(), "hook ver 1.6bug55 " + flavor);
 }
 String photoId = numId;
 if (photoId == null && url != null) {
@@ -641,41 +786,31 @@ e = new Entry(id, e.videoUrl, e.audioUrl, url, now);
 KuaishouDiag.send(ctx, "webFallbackEntry photoId=" + id + " audio=" + audio
 + " keptVideo=" + (e.videoUrl != null) + " keptAudio=" + (e.audioUrl != null));
 }
-Intent intent = new Intent();
-intent.setClassName("com.zen.douyinaudio",
-"com.zen.douyinaudio.SaveService");
-intent.putExtra("url", url!= null? url: "");
-intent.putExtra("photoId", e.photoId);
-intent.putExtra("videoUrl", e.videoUrl);
-intent.putExtra("audioUrl", e.audioUrl);
-intent.putExtra("mode", audio? "ks_audio": "ks_video");
-intent.putExtra("hookDt", dt);
-try {
-if (android.os.Build.VERSION.SDK_INT >= 26)
-ctx.startForegroundService(intent);
-else
-ctx.startService(intent);
-} catch (Throwable t) {
-XposedBridge.log(TAG + "start service failed, in-process fallback: " + t);
-KuaishouDiag.send(ctx, "startService FAIL err=" + t + " mode=" + (audio ? "ks_audio" : "ks_video") + " photoId=" + e.photoId);
+// 1.6bug59: save in Kuaishou's own process -- no foreground
+// service, no notification-bar entry, pill only (Zen).
+// Kuaishou is foreground while copying and not proxy-
+// whitelisted, so downloads go direct as before; pill
+// broadcasts and diag routing already target this process /
+// the module receiver respectively.
 final Context app = ctx.getApplicationContext();
 final Entry fe = e;
 final boolean fa = audio;
 final long fdt = dt;
+final String furl = url;
 new Thread(new Runnable() {
 @Override public void run() {
 try {
-// Go through the same dispatcher as SaveService, so the
-// photoId-window decision applies here too.
-KuaishouSave.run(app, fe.photoId, fe.videoUrl, fe.audioUrl,
-fe.webUrl, fa ? "ks_audio" : "ks_video", fdt);
+String name = KuaishouSave.run(app, fe.photoId, fe.videoUrl,
+fe.audioUrl, furl, fa ? "ks_audio" : "ks_video", fdt);
+KuaishouDiag.send(app, "saved: " + name);
 } catch (Throwable ex) {
-Saver.toast(app, "保存失败：" + Saver.shortReason(ex));
+KuaishouDiag.send(app, "save FAILED: " + ex);
+KuaishouSave.progressDone(app, "Zen：保存失败："
++ Saver.shortReason(ex));
 }
 }
 }, "ZenKSSave").start();
-}
-KuaishouDiag.send(ctx, "dispatch mode=" + (audio ? "ks_audio" : "ks_video")
+KuaishouDiag.send(ctx, "dispatch in-process ver=1.6 mode=" + (audio ? "ks_audio" : "ks_video")
 + " photoId=" + e.photoId + " dt=" + dt);
 XposedBridge.log(TAG + "save triggered " + key + " audio=" + audio
 + " photoId=" + e.photoId);
@@ -846,6 +981,127 @@ return fallback;
 } catch (Throwable t) {
 return null;
 }
+}
+
+// ---- Progress pill (1.6bug55, same style as X bug44) -------------------
+// Save runs in the module process; progress notes arrive by broadcast
+// (KuaishouSave.progress) and render as a top-center dark pill on the
+// current activity decor: % + remaining seconds, result stays 2.5s,
+// 30s watchdog removes it if notes stop.
+private static volatile java.lang.ref.WeakReference<android.app.Activity> lastAct;
+private static TextView progressView;
+private static int progressGen;
+private static volatile boolean progressReceiverOn = false;
+
+private static void hookProgressPill() {
+try {
+XposedHelpers.findAndHookMethod(android.app.Activity.class,
+"onResume", new XC_MethodHook() {
+@Override protected void afterHookedMethod(MethodHookParam param) {
+android.app.Activity act = (android.app.Activity) param.thisObject;
+lastAct = new java.lang.ref.WeakReference<android.app.Activity>(act);
+registerProgressReceiver(act.getApplicationContext());
+}
+});
+} catch (Throwable t) {
+XposedBridge.log(TAG + "progress pill hook failed: " + t);
+}
+}
+
+private static void registerProgressReceiver(Context app) {
+if (progressReceiverOn || app == null) return;
+synchronized (KuaishouHook.class) {
+if (progressReceiverOn) return;
+try {
+android.content.BroadcastReceiver r = new android.content.BroadcastReceiver() {
+@Override public void onReceive(Context c, Intent i) {
+if (i == null) return;
+String text = i.getStringExtra("text");
+if (text == null) return;
+progressNote(text, i.getBooleanExtra("done", false));
+}
+};
+app.registerReceiver(r, new android.content.IntentFilter(
+KuaishouSave.PROGRESS_ACTION));
+progressReceiverOn = true;
+KuaishouDiag.send(app, "progress pill receiver registered");
+} catch (Throwable t) {
+XposedBridge.log(TAG + "progress receiver failed: " + t);
+}
+}
+}
+
+private static void progressNote(final String text, final boolean done) {
+new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {
+@Override public void run() {
+try {
+progressGen++;
+android.app.Activity act = lastAct == null ? null : lastAct.get();
+if (act == null || act.getWindow() == null) return;
+View host = act.getWindow().getDecorView();
+if (!(host instanceof ViewGroup)) return;
+Context octx = host.getContext();
+float density = octx.getResources().getDisplayMetrics().density;
+if (progressView == null) {
+progressView = new TextView(octx);
+progressView.setTextColor(0xFFFFFFFF);
+progressView.setTextSize(13);
+progressView.setSingleLine(false); progressView.setMaxLines(2); // 1.6bug60 wrap, no truncation
+progressView.setGravity(android.view.Gravity.CENTER);
+progressView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+progressView.setPadding(Math.round(14 * density), Math.round(8 * density),
+Math.round(14 * density), Math.round(8 * density));
+android.graphics.drawable.GradientDrawable bg =
+new android.graphics.drawable.GradientDrawable();
+bg.setColor(0xCC222222);
+bg.setCornerRadius(16 * density);
+progressView.setBackground(bg);
+progressView.setElevation(12 * density);
+}
+if (progressView.getParent() != host) {
+if (progressView.getParent() != null)
+((ViewGroup) progressView.getParent()).removeView(progressView);
+((ViewGroup) host).addView(progressView);
+}
+progressView.setTranslationX(0f);
+progressView.setTranslationY(0f);
+if (host.getWidth() > 0) progressView.setMaxWidth((int) (host.getWidth() * 0.86f));
+if (host instanceof android.widget.FrameLayout) {
+android.widget.FrameLayout.LayoutParams lp =
+new android.widget.FrameLayout.LayoutParams(
+ViewGroup.LayoutParams.WRAP_CONTENT,
+ViewGroup.LayoutParams.WRAP_CONTENT);
+lp.gravity = android.view.Gravity.TOP
+| android.view.Gravity.CENTER_HORIZONTAL;
+lp.topMargin = Math.round(112 * density) /*1.6bug60 below search/top bar*/;
+progressView.setLayoutParams(lp);
+}
+progressView.setText(text);
+progressView.setVisibility(View.VISIBLE);
+progressView.bringToFront();
+progressView.requestLayout();
+progressView.invalidate();
+final int gen = progressGen;
+new android.os.Handler(android.os.Looper.getMainLooper())
+.postDelayed(new Runnable() {
+@Override public void run() {
+if (gen != progressGen) return;
+removePill();
+}
+}, done ? 2500 : 30000);
+} catch (Throwable t) {
+XposedBridge.log(TAG + "progress pill err " + t);
+}
+}
+});
+}
+
+private static void removePill() {
+try {
+if (progressView != null && progressView.getParent() != null)
+((ViewGroup) progressView.getParent()).removeView(progressView);
+} catch (Throwable ignored) {}
+progressView = null;
 }
 
 private static Context currentContext() {

@@ -83,15 +83,7 @@ public class MainHook implements IXposedHookLoadPackage {
             }
             return;
         }
-        // Kuaishou: fully isolated branch, added 2026-12-11 (1.6bug1).
-        if ("com.smile.gifmaker".equals(lpparam.packageName)) {
-            try {
-                KuaishouHook.init(lpparam);
-            } catch (Throwable t) {
-                XposedBridge.log(TAG + "kuaishou init failed: " + t);
-            }
-            return;
-        }
+        // Kuaishou full app removed 2026-12-17 (1.6bug54): Zen no longer uses it; Lite only.
         // Kuaishou Lite (极速版): same KuaishouHook, added 2026-12-12
         // (1.5bug59). Same codebase/class names as the full app; the
         // hook is defensive (install errors go to the diag), and the
@@ -118,9 +110,19 @@ public class MainHook implements IXposedHookLoadPackage {
             }
             return;
         }
+        // LINE region spoof: isolated branch, added 2026-12-13 (1.6bug1).
+        if ("jp.naver.line.android".equals(lpparam.packageName)) {
+            try {
+                LineHook.init(lpparam);
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + "line init failed: " + t);
+            }
+            return;
+        }
         if (!DOUYIN_PKG.equals(lpparam.packageName)) return;
         if (!lpparam.packageName.equals(lpparam.processName)) return;
         XposedBridge.log(TAG + "loaded into process " + lpparam.processName);
+        hookProgressPill();
         // 1.6: share-panel 保存视频 button removed (帮上热门 restored);
         // Douyin uses copy-once-video / copy-again-audio like the
         // other apps. Decision is service-side in Saver.runCopy.
@@ -399,38 +401,34 @@ public class MainHook implements IXposedHookLoadPackage {
         }
     }
 
-    // Hands the job to the module's own SaveService so it survives app/page
-    // switches. BUT: an app that has never been launched sits in Android's
-    // "stopped" state and the system silently refuses to start its service —
-    // so check that first and fall back to in-process saving (plus a one-time
-    // "tap the Zen icon" hint) when stopped.
+    // 1.6bug59: Douyin save runs in Douyin's own process (same
+    // pattern X settled on in bug42). The module-process
+    // foreground service forced a notification-bar entry that
+    // IMPORTANCE_MIN only folded into the collapsed group --
+    // Zen wants it gone, and Android will not run a foreground
+    // service without one. In-process: no service, no
+    // notification at all, progress/result on the pill only.
+    // Douyin is foreground while copying and its process is
+    // not proxy-whitelisted, so downloads go direct exactly as
+    // they did from the module process. SaveService is left
+    // untouched for Kuaishou/Bilibili.
+    private static volatile boolean stoppedHintShown = false;
+
     private void onShareLink(final Context ctx, final String shareUrl, final boolean video) {
-        boolean stopped = false;
         try {
             android.content.pm.ApplicationInfo ai =
                     ctx.getPackageManager().getApplicationInfo("com.zen.douyinaudio", 0);
-            stopped = (ai.flags & android.content.pm.ApplicationInfo.FLAG_STOPPED) != 0;
+            boolean stopped = (ai.flags
+                    & android.content.pm.ApplicationInfo.FLAG_STOPPED) != 0;
+            if (stopped && !stoppedHintShown) {
+                stoppedHintShown = true;
+                Saver.toast(ctx, "先点一下桌面上的 Zen 图标激活一次");
+            }
         } catch (Throwable ignored) {
         }
-        XposedBridge.log(TAG + "our app stopped=" + stopped);
-        if (stopped) {
-            Saver.toast(ctx, "先点一下桌面上的 Zen 图标激活一次");
-            runInProcess(ctx, shareUrl, video);
-            return;
-        }
-        try {
-            Intent i = new Intent();
-            i.setClassName("com.zen.douyinaudio", "com.zen.douyinaudio.SaveService");
-            i.setAction("com.zen.douyinaudio.SAVE");
-            i.putExtra("url", shareUrl);
-            i.putExtra("mode", video ? "video" : "audio");
-            if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i);
-            else ctx.startService(i);
-            XposedBridge.log(TAG + "handed to SaveService: " + shareUrl);
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + "service start failed, in-process fallback: " + t);
-            runInProcess(ctx, shareUrl, video);
-        }
+        DouyinDiag.send(ctx, "save in-process ver=1.6 mode="
+                + (video ? "video" : "audio"));
+        runInProcess(ctx, shareUrl, video);
     }
 
     private void runInProcess(final Context ctx, final String shareUrl, final boolean video) {
@@ -438,11 +436,16 @@ public class MainHook implements IXposedHookLoadPackage {
             @Override
             public void run() {
                 try {
-                    if (video) Saver.runCopy(ctx, shareUrl); else Saver.run(ctx, shareUrl);
+                    String name = video ? Saver.runCopy(ctx, shareUrl)
+                            : Saver.run(ctx, shareUrl);
+                    DouyinDiag.send(ctx, (video ? "video saved: " : "saved: ")
+                            + name);
                 } catch (Throwable e) {
                     XposedBridge.log(TAG + "job failed: " + e);
-                    Saver.toast(ctx, video ? "视频保存失败：" + Saver.shortReason(e)
-                            : "音频保存失败，看LSPosed日志");
+                    DouyinDiag.send(ctx, "video save FAILED: " + e);
+                    // Pill only -- no duplicate toast/notification.
+                    Saver.progressDone(ctx, "Zen：保存失败："
+                            + Saver.shortReason(e));
                 }
             }
         }, "DyAudioWorker").start();
@@ -547,4 +550,193 @@ public class MainHook implements IXposedHookLoadPackage {
             }
         }
     }
+
+    // ---- Progress pill (1.6bug56, same style as X bug44/KS bug55) ----
+    // Save runs in the module process; notes arrive by broadcast
+    // (Saver.progress) and render top-center: % + remaining seconds.
+    private static volatile java.lang.ref.WeakReference<android.app.Activity> lastAct;
+    private static TextView progressView;
+    private static android.widget.FrameLayout progressHost;
+    private static boolean pillCenterDiagDone = false;
+    private static int progressGen;
+    private static volatile boolean progressReceiverOn = false;
+
+    private static void hookProgressPill() {
+        try {
+            XposedHelpers.findAndHookMethod(android.app.Activity.class,
+                    "onResume", new XC_MethodHook() {
+                        @Override protected void afterHookedMethod(MethodHookParam param) {
+                            android.app.Activity act =
+                                    (android.app.Activity) param.thisObject;
+                            lastAct = new java.lang.ref.WeakReference<android.app.Activity>(act);
+                            registerProgressReceiver(act.getApplicationContext());
+                        }
+                    });
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "progress pill hook failed: " + t);
+        }
+    }
+
+    private static void registerProgressReceiver(Context app) {
+        if (progressReceiverOn || app == null) return;
+        synchronized (MainHook.class) {
+            if (progressReceiverOn) return;
+            try {
+                android.content.BroadcastReceiver r =
+                        new android.content.BroadcastReceiver() {
+                    @Override public void onReceive(Context c, Intent i) {
+                        if (i == null) return;
+                        String text = i.getStringExtra("text");
+                        if (text == null) return;
+                        progressNote(text, i.getBooleanExtra("done", false));
+                    }
+                };
+                app.registerReceiver(r, new android.content.IntentFilter(
+                        Saver.PROGRESS_ACTION));
+                progressReceiverOn = true;
+                DouyinDiag.send(app, "progress pill receiver registered ver=1.6");
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + "progress receiver failed: " + t);
+            }
+        }
+    }
+
+    private static void progressNote(final String text, final boolean done) {
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
+            @Override public void run() {
+                try {
+                    progressGen++;
+                    android.app.Activity act =
+                            lastAct == null ? null : lastAct.get();
+                    if (act == null || act.getWindow() == null) return;
+                    View host = act.getWindow().getDecorView();
+                    if (!(host instanceof ViewGroup)) return;
+                    Context octx = host.getContext();
+                    float density = octx.getResources()
+                            .getDisplayMetrics().density;
+                    if (progressView == null) {
+                        progressView = new TextView(octx);
+                        progressView.setTextColor(0xFFFFFFFF);
+                        progressView.setTextSize(13);
+                        progressView.setSingleLine(false);
+                        progressView.setMaxLines(2);
+                        progressView.setGravity(android.view.Gravity.CENTER);
+                        progressView.setEllipsize(
+                                android.text.TextUtils.TruncateAt.END);
+                        progressView.setPadding(Math.round(14 * density),
+                                Math.round(8 * density),
+                                Math.round(14 * density),
+                                Math.round(8 * density));
+                        android.graphics.drawable.GradientDrawable bg =
+                                new android.graphics.drawable.GradientDrawable();
+                        bg.setColor(0xCC222222);
+                        bg.setCornerRadius(16 * density);
+                        progressView.setBackground(bg);
+                        progressView.setElevation(12 * density);
+                    }
+                    // 1.6bug59: pill looked off-centre hanging
+                    // directly on the decor (bug56-58). Hang it in
+                    // a full-width transparent host instead and
+                    // centre inside that, then verify/correct the
+                    // on-screen centre after layout -- centred on
+                    // the screen whatever the decor padding is.
+                    if (progressHost == null) {
+                        progressHost = new android.widget.FrameLayout(octx);
+                        progressHost.setPadding(0, 0, 0, 0);
+                    }
+                    if (progressView.getParent() != progressHost) {
+                        if (progressView.getParent() != null)
+                            ((ViewGroup) progressView.getParent())
+                                    .removeView(progressView);
+                        android.widget.FrameLayout.LayoutParams plp =
+                                new android.widget.FrameLayout.LayoutParams(
+                                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                                        ViewGroup.LayoutParams.WRAP_CONTENT);
+                        plp.gravity = android.view.Gravity.TOP
+                                | android.view.Gravity.CENTER_HORIZONTAL;
+                        progressHost.addView(progressView, plp);
+                    }
+                    if (progressHost.getParent() != host) {
+                        if (progressHost.getParent() != null)
+                            ((ViewGroup) progressHost.getParent())
+                                    .removeView(progressHost);
+                        android.widget.FrameLayout.LayoutParams hlp =
+                                new android.widget.FrameLayout.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.WRAP_CONTENT);
+                        hlp.gravity = android.view.Gravity.TOP
+                                | android.view.Gravity.CENTER_HORIZONTAL;
+                        hlp.topMargin = Math.round(112 * density) /*1.6bug60 below search/top bar*/;
+                        hlp.leftMargin = 0;
+                        hlp.rightMargin = 0;
+                        ((ViewGroup) host).addView(progressHost, hlp);
+                    }
+                    progressView.setTranslationX(0f);
+                    progressView.setTranslationY(0f);
+                    int hostW = host.getWidth();
+                    if (hostW > 0)
+                        progressView.setMaxWidth((int) (hostW * 0.86f));
+                    progressView.setText(text);
+                    progressView.setVisibility(View.VISIBLE);
+                    progressHost.setVisibility(View.VISIBLE);
+                    progressHost.bringToFront();
+                    progressHost.requestLayout();
+                    progressView.invalidate();
+                    final View fhost = host;
+                    final Context appCtx = act.getApplicationContext();
+                    progressView.post(new Runnable() {
+                        @Override public void run() {
+                            try {
+                                if (progressView == null
+                                        || progressHost == null) return;
+                                int hw = fhost.getWidth();
+                                int pw = progressView.getWidth();
+                                if (hw <= 0 || pw <= 0) return;
+                                int[] loc = new int[2];
+                                progressView.getLocationOnScreen(loc);
+                                int[] hloc = new int[2];
+                                fhost.getLocationOnScreen(hloc);
+                                float want = hloc[0] + hw / 2f;
+                                float got = loc[0] + pw / 2f;
+                                float dx = want - got;
+                                if (Math.abs(dx) > 1f)
+                                    progressView.setTranslationX(
+                                            progressView.getTranslationX() + dx);
+                                if (!pillCenterDiagDone) {
+                                    pillCenterDiagDone = true;
+                                    DouyinDiag.send(appCtx,
+                                            "pill centered hostW=" + hw
+                                            + " pillW=" + pw
+                                            + " dx=" + Math.round(dx));
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+                    final int gen = progressGen;
+                    new Handler(Looper.getMainLooper()).postDelayed(
+                            new Runnable() {
+                        @Override public void run() {
+                            if (gen != progressGen) return;
+                            removePill();
+                        }
+                    }, done ? 2500 : 30000);
+                } catch (Throwable t) {
+                    XposedBridge.log(TAG + "progress pill err " + t);
+                }
+            }
+        });
+    }
+
+    private static void removePill() {
+        try {
+            if (progressHost != null && progressHost.getParent() != null)
+                ((ViewGroup) progressHost.getParent()).removeView(progressHost);
+            else if (progressView != null && progressView.getParent() != null)
+                ((ViewGroup) progressView.getParent()).removeView(progressView);
+        } catch (Throwable ignored) {}
+        progressView = null;
+        progressHost = null;
+    }
+
 }

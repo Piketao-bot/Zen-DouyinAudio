@@ -62,6 +62,83 @@ final class BiliSave {
     // control) — hit on-phone 2026-12-12 21:14 in PiliPlus.
     private static volatile String buvidCookie = null;
 
+    // 1.6bug59: progress pill (Zen: notification bar gone in
+    // every app, pill only). Bilibili had toasts + the service
+    // notification and no pill; notes now broadcast to
+    // BiliHook's receiver in the host (PiliPlus/PiliBro)
+    // process: % + remaining seconds, result stays 2.5s.
+    static final String PROGRESS_ACTION = "com.zen.douyinaudio.BILI_PROGRESS";
+    private static volatile String lastProgressText;
+    private static volatile long lastProgressAt;
+
+    static void progress(Context ctx, String text) { progress(ctx, text, false); }
+
+    static void progressDone(Context ctx, String text) { progress(ctx, text, true); }
+
+    private static void progress(Context ctx, String text, boolean done) {
+        try {
+            long nowMs = System.currentTimeMillis();
+            if (!done) {
+                if (text.equals(lastProgressText)) return;
+                if (text.contains("%") && nowMs - lastProgressAt < 250) return;
+            }
+            lastProgressText = done ? null : text;
+            lastProgressAt = nowMs;
+            android.content.Intent i = new android.content.Intent(PROGRESS_ACTION);
+            i.setPackage(ctx.getPackageName());
+            i.putExtra("text", text);
+            i.putExtra("done", done);
+            ctx.getApplicationContext().sendBroadcast(i);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static String etaText(double sec) {
+        if (Double.isNaN(sec) || Double.isInfinite(sec) || sec > 3600) return "";
+        long v = Math.max(1, Math.min(600, Math.round(sec)));
+        if (v >= 90) return " \u00b7 \u8fd8\u5269\u7ea6" + (v / 60) + "\u5206" + (v % 60) + "\u79d2";
+        return " \u00b7 \u8fd8\u5269\u7ea6" + v + "\u79d2";
+    }
+
+    private static Saver.EnhanceProgress enhanceProgress(final Context ctx) {
+        return new Saver.EnhanceProgress() {
+            @Override public void onProgress(int pct, long etaSec) {
+                progress(ctx, "Zen\uff1a\u5904\u7406\u97f3\u9891 " + pct + "%"
+                        + (etaSec >= 0 ? etaText(etaSec) : ""));
+            }
+        };
+    }
+
+    // 1.6bug63: Bilibili diag sink + verified enhance (directMux
+    // + verifyRms, ADTS retry) replacing 4 ADTS-only call sites
+    // that could ship silent audio / claim enhanced on fallback.
+    private static Saver.DiagSink biliSink(final Context ctx) {
+        return new Saver.DiagSink() {
+            public void log(String line) {
+                BiliDiag.writeFromModule(ctx, line);
+            }
+        };
+    }
+
+    private static boolean enhanceBili(Context ctx, File src, File out,
+            double[] gainOut) {
+        // 1.6: Bilibili-only ceiling 0.58 (same value as
+        // Kuaishou bug52, but forced for all kinds — see
+        // Saver.enhanceVerified). Zen's bug63 save of
+        // BV19RkDzdERE: 1070x1920 AVC, -7.94 LUFS, true peak
+        // +0.21 dBTP clipping at the default 0.89 ceiling.
+        // All four Bili enhance sites funnel through here, so
+        // video and audio saves both get the lowered ceiling;
+        // no other app's ceiling/levels change. Diag
+        // lastLoudnessDiag records ceiling=0.58 as proof.
+        boolean ok = Saver.enhanceVerified(ctx, src, out, gainOut, true,
+                enhanceProgress(ctx), biliSink(ctx), 0.58);
+        BiliDiag.writeFromModule(ctx, "bili enhance applied=" + ok
+                + " gain=" + gainOut[0] + " " + Saver.lastLoudnessDiag
+                + " " + Saver.lastEnhanceDiag);
+        return ok;
+    }
+
     private BiliSave() {
     }
 
@@ -91,7 +168,7 @@ final class BiliSave {
         lastResolvedTime = now;
 
         boolean audio = "bili_audio".equals(mode);
-        Saver.toast(ctx, audio ? "正在保存音频…" : "正在保存视频…");
+        progress(ctx, audio ? "Zen：解析音频中…" : "Zen：解析视频中…");
 
         // ---- view: title + cid ----
         String viewUrl = "https://api.bilibili.com/x/web-interface/view?"
@@ -184,7 +261,7 @@ final class BiliSave {
                                         : (Integer) a[1] - (Integer) b[1];
                             }
                         });
-                while (videoCands.size() > 3)
+                while (videoCands.size() > 6)
                     videoCands.remove(videoCands.size() - 1);
             }
             JSONArray as = dash.optJSONArray("audio");
@@ -292,8 +369,7 @@ final class BiliSave {
             boolean enhanced = false;
             try {
                 long tEnh0 = System.currentTimeMillis();
-                enhanced = Saver.enhanceAudio(ctx, aFile, loudAudio,
-                        gainOut, true);
+                enhanced = enhanceBili(ctx, aFile, loudAudio, gainOut);
                 tEnhMs = System.currentTimeMillis() - tEnh0;
             } catch (Throwable t) {
                 BiliDiag.writeFromModule(ctx, "video bvid=" + bvid
@@ -320,13 +396,49 @@ final class BiliSave {
                     File muxed = new File(ctx.getCacheDir(),
                             "bili_" + bvid + "_mux.mp4");
                     long tMux0 = System.currentTimeMillis();
-                    Saver.muxVideoWithAudio(vFile, muxAudio, muxed);
+                    // 1.6bug20 (same rule as IG bug18): same
+                    // quality id already prefers avc1 in
+                    // selection; top档 only AV1 means transcode
+                    // to AVC at the same resolution first (no
+                    // AV1 hardware decode on Zen's phone:
+                    // remuxed AV1 stutters / loses sync), remux
+                    // only as fallback, never downgrade.
+                    boolean remux = candCodec.startsWith("av01");
+                    if (remux) {
+                        File avcFile = null;
+                        try {
+                            avcFile = AvcTranscoder.transcodeToAvc(
+                                    ctx, vFile, "zen_bili_avc_",
+                                    new AvcTranscoder.Log() {
+                                        public void log(String line) {
+                                            BiliDiag.writeFromModule(
+                                                    ctx, line);
+                                        }
+                                    }, null);
+                            Saver.muxVideoWithAudio(avcFile,
+                                    muxAudio, muxed);
+                            BiliDiag.writeFromModule(ctx,
+                                    "video transcode-avc q=" + candQ
+                                    + " codec=" + candCodec);
+                        } catch (Throwable te) {
+                            BiliDiag.writeFromModule(ctx,
+                                    "video transcode failed, "
+                                    + "remux-fallback q=" + candQ
+                                    + " err=" + te);
+                            Mp4Remux.remuxVideoWithAudio(vFile,
+                                    muxAudio, muxed);
+                        } finally {
+                            if (avcFile != null) avcFile.delete();
+                        }
+                    } else {
+                        Saver.muxVideoWithAudio(vFile, muxAudio, muxed);
+                    }
                     tMuxMs = System.currentTimeMillis() - tMux0;
                     boolean ok = muxed.length() > 0
                             && Saver.hasVideoTrack(muxed)
                             && Saver.hasAudioTrack(muxed)
-                            && Saver.lastMuxAudioSamples > 0
-                            && Saver.lastMuxVideoSamples > 0;
+                            && (remux || (Saver.lastMuxAudioSamples > 0
+                            && Saver.lastMuxVideoSamples > 0));
                     BiliDiag.writeFromModule(ctx, "verify video bvid=" + bvid
                             + " q=" + candQ + " codec=" + candCodec
                             + " ok=" + ok + " enhanced=" + enhanced
@@ -364,8 +476,7 @@ final class BiliSave {
                 File loudAudio = new File(ctx.getCacheDir(),
                         "bili_" + bvid + "_loud.m4a");
                 long tEnh0 = System.currentTimeMillis();
-                boolean enhanced = Saver.enhanceAudio(ctx, tmp, loudAudio,
-                        gainOut, true);
+                boolean enhanced = enhanceBili(ctx, tmp, loudAudio, gainOut);
                 tEnhMs = System.currentTimeMillis() - tEnh0;
                 if (enhanced) {
                     File muxed = new File(ctx.getCacheDir(),
@@ -398,12 +509,12 @@ final class BiliSave {
         BiliDiag.writeFromModule(ctx, "video bvid=" + bvid
                 + " gain=" + gainOut[0] + " applied=" + loudnessApplied
                 + " dlMs=" + tDlMs + " enhMs=" + tEnhMs + " muxMs=" + tMuxMs);
-        String name = baseName + ".mp4";
-        publishVideo(ctx, out, name);
+        progress(ctx, "Zen：合成视频中…");
+        String name = publishVideo(ctx, out, baseName + ".mp4");
         out.delete();
-        Saver.toast(ctx, loudnessApplied
-                ? "视频已保存到 Movies/Bilibili（音量已增强）"
-                : "视频已保存到 Movies/Bilibili");
+        progressDone(ctx, loudnessApplied
+                ? "✓ 视频已保存 · 已增强\nMovies/Bilibili"
+                : "✓ 视频已保存\nMovies/Bilibili");
         XLog.log(TAG + "saved Movies/Bilibili/" + name);
         return name;
     }
@@ -414,6 +525,7 @@ final class BiliSave {
         double[] gainOut = new double[]{-1};
         File loud = new File(ctx.getCacheDir(), "bili_" + bvid + "_audio_out.m4a");
         boolean ok = false;
+        boolean applied = false; // 1.6bug63: true only if verified enhance
 
         // Reuse the audio stream the video save downloaded (same BV =
         // same video, no 串台, no re-download).
@@ -433,10 +545,11 @@ final class BiliSave {
         }
         if (src != null && src.length() > 1024) {
             try {
-                ok = Saver.enhanceAudio(ctx, src, loud, gainOut, true);
+                ok = enhanceBili(ctx, src, loud, gainOut);
             } catch (Throwable t) {
                 ok = false;
             }
+            applied = ok;
             if (!ok) {
                 try {
                     Saver.extractAudio(src, loud);
@@ -454,10 +567,11 @@ final class BiliSave {
                 download(ctx, durl, tmp);
                 if (tmp.length() > 1024) {
                     try {
-                        ok = Saver.enhanceAudio(ctx, tmp, loud, gainOut, true);
+                        ok = enhanceBili(ctx, tmp, loud, gainOut);
                     } catch (Throwable t) {
                         ok = false;
                     }
+                    applied = ok;
                     if (!ok) {
                         try {
                             Saver.extractAudio(tmp, loud);
@@ -476,12 +590,14 @@ final class BiliSave {
             throw new Exception("没有音频轨");
         }
         BiliDiag.writeFromModule(ctx, "audio bvid=" + bvid
-                + " gain=" + gainOut[0] + " ok=" + ok + " bytes=" + loud.length()
+                + " gain=" + gainOut[0] + " ok=" + ok
+                + " applied=" + applied + " bytes=" + loud.length()
                 + " " + Saver.lastLoudnessDiag);
-        String name = baseName + ".m4a";
-        publishAudio(ctx, loud, name);
+        String name = publishAudio(ctx, loud, baseName + ".m4a");
         loud.delete();
-        Saver.toast(ctx, "音频已保存到 Music/Bilibili（音量已增强）");
+        progressDone(ctx, applied
+                ? "✓ 音频已保存 · 已增强\nMusic/Bilibili"
+                : "✓ 音频已保存\nMusic/Bilibili");
         XLog.log(TAG + "saved Music/Bilibili/" + name);
         return name;
     }
@@ -671,11 +787,33 @@ final class BiliSave {
                     continue;
                 }
                 if (code < 200 || code >= 300) throw new Exception("下载 HTTP " + code);
+                long expected = c.getContentLengthLong();
                 InputStream in = c.getInputStream();
                 FileOutputStream fos = new FileOutputStream(out);
                 byte[] buf = new byte[65536];
                 int n;
-                while ((n = in.read(buf)) > 0) fos.write(buf, 0, n);
+                long total = 0;
+                long dlT0 = System.currentTimeMillis();
+                double speedEma = -1, etaEma = -1;
+                while ((n = in.read(buf)) > 0) {
+                    fos.write(buf, 0, n);
+                    total += n;
+                    if (expected > 0) {
+                        int pct = (int) Math.min(100, total * 100 / expected);
+                        long elapsed = System.currentTimeMillis() - dlT0;
+                        double speed = elapsed > 0 ? total * 1000.0 / elapsed : 0;
+                        speedEma = speedEma < 0 ? speed : speedEma * 0.7 + speed * 0.3;
+                        double etaRaw = speedEma > 1 ? (expected - total) / speedEma : -1;
+                        if (etaRaw >= 0)
+                            etaEma = etaEma < 0 ? etaRaw : etaEma * 0.7 + etaRaw * 0.3;
+                        String eta = (total >= 65536 && elapsed >= 1000 && pct >= 1)
+                                ? etaText(etaEma) : "";
+                        progress(ctx, "Zen：下载 " + pct + "%" + eta);
+                    } else {
+                        progress(ctx, "Zen：下载中 "
+                                + String.format("%.1f", total / 1048576.0) + "MB");
+                    }
+                }
                 fos.close();
                 in.close();
                 return;
@@ -858,59 +996,27 @@ final class BiliSave {
         fos.close();
     }
 
-    private static void publishVideo(Context ctx, File video, String name)
+    // 1.6bug63: verified publish (Douyin bug61/62): same-name
+    // _2.._20 retry, IS_PENDING, written/stat check, actual name
+    // returned; no private-dir fake success for video.
+    private static String publishVideo(Context ctx, File video, String name)
             throws Exception {
-        if (android.os.Build.VERSION.SDK_INT >= 29) {
-            ContentResolver r = ctx.getContentResolver();
-            for (int attempt = 0; attempt < 2; attempt++) {
-                String tryName = attempt == 0 ? name
-                        : name.replace(".mp4", "_" + System.currentTimeMillis() + ".mp4");
-                ContentValues v = new ContentValues();
-                v.put(MediaStore.Video.Media.DISPLAY_NAME, tryName);
-                v.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4");
-                v.put(MediaStore.Video.Media.RELATIVE_PATH,
-                        Environment.DIRECTORY_MOVIES + "/Bilibili");
-                Uri uri = r.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, v);
-                if (uri != null) {
-                    OutputStream os = r.openOutputStream(uri);
-                    FileInputStream fis = new FileInputStream(video);
-                    byte[] buf = new byte[65536];
-                    int n;
-                    while ((n = fis.read(buf)) > 0) os.write(buf, 0, n);
-                    fis.close();
-                    if (os != null) os.close();
-                    return;
-                }
-            }
-        }
-        File dir = new File(ctx.getExternalFilesDir(null), "Bilibili");
-        if (!dir.exists()) dir.mkdirs();
-        copyFile(video, new File(dir, name));
+        String base = name.endsWith(".mp4")
+                ? name.substring(0, name.length() - 4) : name;
+        return Saver.publishMediaVerified(ctx, video,
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI, base, ".mp4",
+                "video/mp4", Environment.DIRECTORY_MOVIES + "/Bilibili",
+                "video", biliSink(ctx));
     }
 
-    private static void publishAudio(Context ctx, File audio, String name)
+    private static String publishAudio(Context ctx, File audio, String name)
             throws Exception {
-        ContentResolver r = ctx.getContentResolver();
-        for (int attempt = 0; attempt < 2; attempt++) {
-            String tryName = attempt == 0 ? name
-                    : name.replace(".m4a", "_" + System.currentTimeMillis() + ".m4a");
-            ContentValues v = new ContentValues();
-            v.put(MediaStore.Audio.Media.DISPLAY_NAME, tryName);
-            v.put(MediaStore.Audio.Media.MIME_TYPE, "audio/mp4");
-            v.put(MediaStore.Audio.Media.RELATIVE_PATH,
-                    Environment.DIRECTORY_MUSIC + "/Bilibili");
-            Uri uri = r.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, v);
-            if (uri != null) {
-                OutputStream os = r.openOutputStream(uri);
-                FileInputStream fis = new FileInputStream(audio);
-                byte[] buf = new byte[65536];
-                int n;
-                while ((n = fis.read(buf)) > 0) os.write(buf, 0, n);
-                fis.close();
-                if (os != null) os.close();
-                return;
-            }
-        }
-        throw new Exception("保存到 Music/Bilibili 失败");
+        String base = name.endsWith(".m4a")
+                ? name.substring(0, name.length() - 4) : name;
+        return Saver.publishMediaVerified(ctx, audio,
+                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, base, ".m4a",
+                "audio/mp4", Environment.DIRECTORY_MUSIC + "/Bilibili",
+                "audio", biliSink(ctx));
     }
+
 }

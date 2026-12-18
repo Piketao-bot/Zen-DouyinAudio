@@ -47,6 +47,7 @@ final class XHook {
         hookDataAdBlock(lpparam);
         hookImmersive(lpparam);
         hookDialogOverlay();
+        hookActivityTrack();
         hookClipboard(lpparam);
         hookToast();
     }
@@ -78,9 +79,15 @@ final class XHook {
                         if(id==0) return;
                         String url="https://x.com/i/status/"+id+"/video/"+idx;
                         Context ctx=currentContext(); if(ctx==null) return;
-                        Intent intent=new Intent(); intent.setClassName("com.zen.douyinaudio","com.zen.douyinaudio.SaveService");
-                        intent.putExtra("url",url); intent.putExtra("mode", off?"x_audio":"x_video");
-                        if(android.os.Build.VERSION.SDK_INT>=26) ctx.startForegroundService(intent); else ctx.startService(intent);
+                        // 1.6bug59: in-process like copy-link --
+                        // no foreground service/notification, pill only.
+                        final Context app=ctx.getApplicationContext();
+                        final String furl=url; final boolean faudio=off;
+                        new Thread(new Runnable(){ @Override public void run(){
+                            try { if(faudio) XSave.runAudio(app,furl); else XSave.run(app,furl); }
+                            catch(Throwable e){ XDiag.send(app,"x immersive save FAILED err="+e);
+                                progressNote("保存失败"); hideProgressDelayed(); }
+                        }},"ZenXSave").start();
                         param.setResult(null);
                     }catch(Throwable t){ XposedBridge.log(TAG+"immersive err "+t); }
                 }
@@ -88,16 +95,26 @@ final class XHook {
         }catch(Throwable t){ XposedBridge.log(TAG+"immersive install err "+t); }
     }
     private static boolean isPromotedItem(Object item) {
+        // 12.52: com.x.models.ff is a sort enum (Likes/Recency/Relevance),
+        // NOT a promoted marker -- never filter on it (would drop normal posts).
+        // Diag 2026-12-17 + 12.52 dex: promoted marker is field type
+        // com.x.models.ef = TimelinePromotedMetadata (toString verified in
+        // classes8.dex), e.g. timelines/items/l1.e; null on normal posts,
+        // set on ads. Also accept renamed class via toString prefix, and
+        // keep the com.x.promoted.* check.
         try {
             for (Field f : item.getClass().getDeclaredFields()) {
-                if (f.getType().getName().equals("com.x.models.ff")) {
+                if (f.getType().getName().startsWith("com.x.promoted.")
+                        || f.getType().getName().equals("com.x.models.ef")) {
                     f.setAccessible(true);
                     if (f.get(item) != null) return true;
                 }
-                // nested promoted: field object containing ff field (event/trend)
                 if (f.getType().getName().startsWith("com.x.models.") && !f.getType().isPrimitive()) {
                     f.setAccessible(true); Object v=f.get(item);
-                    if (v!=null) for (Field g: v.getClass().getDeclaredFields()) if (g.getType().getName().equals("com.x.models.ff")) { g.setAccessible(true); if (g.get(v)!=null) return true; }
+                    if (v!=null) {
+                        if (v.toString().startsWith("TimelinePromotedMetadata(")) return true;
+                        for (Field g: v.getClass().getDeclaredFields()) if (g.getType().getName().startsWith("com.x.promoted.") || g.getType().getName().equals("com.x.models.ef")) { g.setAccessible(true); if (g.get(v)!=null) return true; }
+                    }
                 }
             }
         } catch (Throwable ignored) {}
@@ -129,31 +146,44 @@ final class XHook {
         }
         return out;
     }
+    private static final java.util.Set<String> diagSeen=new java.util.HashSet<String>();
+    private static void diagItems(java.util.List items){
+        // Dedupe by class + which fields are set, not class alone: a normal
+        // post and an ad post share the class and differ only in null/set
+        // fields, so class-only dedupe would hide the promoted marker.
+        try{ for(Object item:items){ if(item==null) continue; String cn=item.getClass().getName();
+            StringBuilder sb=new StringBuilder("x ad diag item="+cn+" fields=");
+            for(Field f:item.getClass().getDeclaredFields()){ try{f.setAccessible(true); Object v=f.get(item);
+                sb.append(f.getName()).append(":").append(f.getType().getName()).append(v==null?"=null":"=set").append(";");
+                if(v!=null && f.getType().getName().startsWith("com.x.models.")) for(Field g:v.getClass().getDeclaredFields()){try{g.setAccessible(true); sb.append("[").append(g.getName()).append(":").append(g.getType().getName()).append(g.get(v)==null?"=null":"=set").append("]");}catch(Throwable ignored){}}
+            }catch(Throwable ignored){} }
+            String line=sb.toString();
+            synchronized(diagSeen){ if(diagSeen.size()>=60 || !diagSeen.add(line)) continue; }
+            Context ctx=currentContext(); if(ctx!=null) XDiag.send(ctx,line); XposedBridge.log(TAG+line);
+        }}catch(Throwable ignored){}
+    }
     private static void hookDataAdBlock(XC_LoadPackage.LoadPackageParam lp) {
+        // 12.52: urt.f0.d(List,c0)->urt.n0(List,List); old urt.i/o0 gone.
         try {
-            Class<?> cls=Class.forName("com.x.repositories.urt.i", false, lp.classLoader);
-            for (java.lang.reflect.Method m: cls.getDeclaredMethods()) {
-                if (!java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
-                if (m.getParameterTypes().length==0 || m.getParameterTypes()[0]!=java.util.List.class) continue;
-                if (!m.getReturnType().getName().equals("com.x.repositories.urt.o0")) continue;
-                Object[] hp=new Object[m.getParameterTypes().length+1]; System.arraycopy(m.getParameterTypes(),0,hp,0,m.getParameterTypes().length); hp[hp.length-1]=new XC_MethodHook(){
-                    @Override protected void afterHookedMethod(MethodHookParam param){
-                        try{
-                            Object r=param.getResult(); if(r==null) return;
-                            Field a=r.getClass().getDeclaredField("a"); a.setAccessible(true);
-                            Field b=r.getClass().getDeclaredField("b"); b.setAccessible(true);
-                            java.util.List items=(java.util.List)a.get(r); if(items==null) return;
-                            java.util.List filtered=filterItems(items);
-                            if(filtered.size()!=items.size()){
-                                Object nr=r.getClass().getDeclaredConstructor(java.util.List.class,java.util.List.class).newInstance(filtered,b.get(r));
-                                param.setResult(nr);
-                                XposedBridge.log(TAG+"adfilter removed "+(items.size()-filtered.size()));
-                            }
-                        }catch(Throwable t){ XposedBridge.log(TAG+"adfilter err "+t); }
-                    }
-                }; XposedHelpers.findAndHookMethod(cls, m.getName(), hp);
-                XposedBridge.log(TAG+"adfilter hooked "+m);
-            }
+            Class<?> cls=Class.forName("com.x.repositories.urt.f0", false, lp.classLoader);
+            Class<?> c0=Class.forName("com.x.main.landing.c0", false, lp.classLoader);
+            XposedHelpers.findAndHookMethod(cls,"d",java.util.List.class,c0,new XC_MethodHook(){
+                @Override protected void afterHookedMethod(MethodHookParam param){
+                    try{ Object r=param.getResult(); if(r==null) return;
+                        Field a=r.getClass().getDeclaredField("a"); a.setAccessible(true);
+                        Field b=r.getClass().getDeclaredField("b"); b.setAccessible(true);
+                        java.util.List items=(java.util.List)a.get(r); if(items==null) return;
+                        diagItems(items);
+                        java.util.List filtered=filterItems(items);
+                        if(filtered.size()!=items.size()){
+                            Object nr=r.getClass().getDeclaredConstructor(java.util.List.class,java.util.List.class).newInstance(filtered,b.get(r));
+                            param.setResult(nr);
+                            Context ctx=currentContext(); if(ctx!=null) XDiag.send(ctx,"x adfilter removed="+(items.size()-filtered.size())+" total="+items.size());
+                            XposedBridge.log(TAG+"adfilter removed "+(items.size()-filtered.size()));
+                        }
+                    }catch(Throwable t){ XposedBridge.log(TAG+"adfilter err "+t); }
+                }});
+            XposedBridge.log(TAG+"adfilter hooked f0.d");
         } catch(Throwable t){ XposedBridge.log(TAG+"adfilter install err "+t); }
     }
     private static void hookAdBlock() {
@@ -190,7 +220,7 @@ final class XHook {
                     final android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
                     final Runnable[] r = new Runnable[1];
                     r[0] = new Runnable() { @Override public void run() {
-                        try { scanAds(act.getWindow().getDecorView(), 0); try { scanA11y(act.getWindow().getDecorView().createAccessibilityNodeInfo(), 0); } catch (Throwable ignored) {} android.app.NotificationManager nm = (android.app.NotificationManager) act.getSystemService(Context.NOTIFICATION_SERVICE); if (android.os.Build.VERSION.SDK_INT >= 26) nm.createNotificationChannel(new android.app.NotificationChannel("zenx", "ZenX", android.app.NotificationManager.IMPORTANCE_LOW)); android.app.Notification.Builder b = android.os.Build.VERSION.SDK_INT >= 26 ? new android.app.Notification.Builder(act, "zenx") : new android.app.Notification.Builder(act); nm.notify(9999, b.setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle("adscan").setContentText("texts=" + adTexts + " cds=" + adCds).build()); adTexts = 0; adCds = 0; } catch (Throwable ignored) {}
+                        try { scanAds(act.getWindow().getDecorView(), 0); try { scanA11y(act.getWindow().getDecorView().createAccessibilityNodeInfo(), 0); } catch (Throwable ignored) {} adTexts = 0; adCds = 0; } catch (Throwable ignored) {}
                         h.postDelayed(r[0], 1000);
                     }};
                     h.postDelayed(r[0], 500);
@@ -833,6 +863,131 @@ final class XHook {
         }
     }
 
+
+    // 1.6bug44: progress pill (Zen request). X save runs in-process
+    // (bug42) so the pill can hang on the current activity decor:
+    // top-center dark pill, % + ETA fed from XSave, result stays
+    // briefly, watchdog removes it if notes stop.
+    private static volatile java.lang.ref.WeakReference<android.app.Activity> lastAct;
+    private static TextView progressView;
+    private static int progressGen;
+    private static volatile String lastProgressText;
+    private static volatile long lastProgressAt;
+
+    private static void hookActivityTrack() {
+        try {
+            XposedHelpers.findAndHookMethod(android.app.Activity.class,
+                    "onResume", new XC_MethodHook() {
+                        @Override protected void afterHookedMethod(MethodHookParam param) {
+                            lastAct = new java.lang.ref.WeakReference<android.app.Activity>(
+                                    (android.app.Activity) param.thisObject);
+                        }
+                    });
+        } catch (Throwable ignored) {}
+    }
+
+    static String etaText(double sec) {
+        if (Double.isNaN(sec) || Double.isInfinite(sec) || sec > 3600) return "";
+        long v = Math.max(1, Math.min(600, Math.round(sec)));
+        if (v >= 90) return " \u00b7 \u8fd8\u5269\u7ea6" + (v / 60) + "\u5206" + (v % 60) + "\u79d2";
+        return " \u00b7 \u8fd8\u5269\u7ea6" + v + "\u79d2";
+    }
+
+    static void progressNote(final String text) {
+        long nowMs = System.currentTimeMillis();
+        if (text.equals(lastProgressText)) return;
+        if (text.contains("%") && nowMs - lastProgressAt < 250) return;
+        lastProgressText = text;
+        lastProgressAt = nowMs;
+        new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {
+            @Override public void run() {
+                try {
+                    progressGen++;
+                    android.app.Activity act = lastAct == null ? null : lastAct.get();
+                    if (act == null || act.getWindow() == null) return;
+                    View host = act.getWindow().getDecorView();
+                    if (!(host instanceof ViewGroup)) return;
+                    Context octx = host.getContext();
+                    float density = octx.getResources().getDisplayMetrics().density;
+                    if (progressView == null) {
+                        progressView = new TextView(octx);
+                        progressView.setTextColor(0xFFFFFFFF);
+                        progressView.setTextSize(13);
+                        progressView.setSingleLine(false); progressView.setMaxLines(2); // 1.6bug60 wrap, no truncation
+                        progressView.setGravity(android.view.Gravity.CENTER);
+                        progressView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                        progressView.setPadding(Math.round(14 * density), Math.round(8 * density),
+                                Math.round(14 * density), Math.round(8 * density));
+                        android.graphics.drawable.GradientDrawable bg =
+                                new android.graphics.drawable.GradientDrawable();
+                        bg.setColor(0xCC222222);
+                        bg.setCornerRadius(16 * density);
+                        progressView.setBackground(bg);
+                        progressView.setElevation(12 * density);
+                    }
+                    if (progressView.getParent() != host) {
+                        if (progressView.getParent() != null)
+                            ((ViewGroup) progressView.getParent()).removeView(progressView);
+                        ((ViewGroup) host).addView(progressView);
+                    }
+                    progressView.setTranslationX(0f);
+                    progressView.setTranslationY(0f);
+                    if (host.getWidth() > 0) progressView.setMaxWidth((int) (host.getWidth() * 0.86f));
+                    if (host instanceof android.widget.FrameLayout) {
+                        android.widget.FrameLayout.LayoutParams lp =
+                                new android.widget.FrameLayout.LayoutParams(
+                                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                                        ViewGroup.LayoutParams.WRAP_CONTENT);
+                        lp.gravity = android.view.Gravity.TOP
+                                | android.view.Gravity.CENTER_HORIZONTAL;
+                        lp.topMargin = Math.round(112 * density) /*1.6bug60 below search/top bar*/;
+                        progressView.setLayoutParams(lp);
+                    }
+                    progressView.setText(text);
+                    progressView.setVisibility(View.VISIBLE);
+                    progressView.bringToFront();
+                    progressView.requestLayout();
+                    progressView.invalidate();
+                    final int gen = progressGen;
+                    new android.os.Handler(android.os.Looper.getMainLooper())
+                            .postDelayed(new Runnable() {
+                        @Override public void run() {
+                            if (gen != progressGen) return;
+                            removePill();
+                        }
+                    }, 30000);
+                } catch (Throwable t) {
+                    XposedBridge.log(TAG + "progress pill err " + t);
+                }
+            }
+        });
+    }
+
+    private static void removePill() {
+        try {
+            if (progressView != null && progressView.getParent() != null)
+                ((ViewGroup) progressView.getParent()).removeView(progressView);
+        } catch (Throwable ignored) {}
+        progressView = null;
+        lastProgressText = null;
+    }
+
+    static void hideProgressDelayed() {
+        final android.os.Handler h =
+                new android.os.Handler(android.os.Looper.getMainLooper());
+        h.post(new Runnable() {
+            @Override public void run() {
+                final int gen = progressGen;
+                h.postDelayed(new Runnable() {
+                    @Override public void run() {
+                        if (gen != progressGen) return;
+                        removePill();
+                    }
+                }, 2500);
+            }
+        });
+    }
+
     private static void hookClipboard(XC_LoadPackage.LoadPackageParam lpparam) {
         try {
             XposedHelpers.findAndHookMethod(android.content.ClipboardManager.class,
@@ -907,31 +1062,30 @@ final class XHook {
                 XposedBridge.log(TAG + "no context for save");
                 return;
             }
-            Intent intent = new Intent();
-            intent.setClassName("com.zen.douyinaudio",
-                    "com.zen.douyinaudio.SaveService");
-            intent.putExtra("url", "https://" + url);
-            intent.putExtra("mode", audioPending ? "x_audio" : "x_video");
+            // bug42: save inside X's own process. NekoBox per-app proxy
+            // whitelists X but not the module app, so downloads from the
+            // module process went direct and video.twimg.com was
+            // unreachable. In-process traffic follows X's proxy route.
+            final Context app = ctx.getApplicationContext();
+            final String saveUrl = "https://" + url;
+            final boolean audio = audioPending;
             audioPending = false;
-            try {
-                if (android.os.Build.VERSION.SDK_INT >= 26)
-                    ctx.startForegroundService(intent);
-                else
-                    ctx.startService(intent);
-            } catch (Throwable t) {
-                XposedBridge.log(TAG + "start service failed, in-process fallback: " + t);
-                final Context app = ctx.getApplicationContext();
-                final String saveUrl = "https://" + url;
-                new Thread(new Runnable() {
-                    @Override public void run() {
-                        try {
-                            XSave.run(app, saveUrl);
-                        } catch (Throwable e) {
-                            Saver.toast(app, "视频保存失败：" + Saver.shortReason(e));
-                        }
+            XDiag.send(app, "x copy save start mode=" + (audio ? "audio" : "video")
+                    + " inProcess=true ver=1.6bug49");
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        if (audio) XSave.runAudio(app, saveUrl);
+                        else XSave.run(app, saveUrl);
+                    } catch (Throwable e) {
+                        XDiag.send(app, "x copy save FAILED mode="
+                                + (audio ? "audio" : "video") + " err=" + e);
+                        progressNote((audio ? "音频保存失败" : "视频保存失败"));
+                        hideProgressDelayed();
+                        // pill only, no duplicate toast (bug59)
                     }
-                }, "ZenXSave").start();
-            }
+                }
+            }, "ZenXSave").start();
             XposedBridge.log(TAG + "save triggered " + url);
         } catch (Throwable t) {
             XposedBridge.log(TAG + "handleCopied failed: " + t);

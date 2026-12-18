@@ -220,9 +220,10 @@ public class ThreadsVideoSave {
     private static volatile boolean inited;
     private static volatile boolean saveToggleInstalled;
     private static volatile boolean saveOpInstalled;
+    private static volatile boolean copyHookInstalled;
 
     static boolean isSaveHookInstalled() {
-        return saveToggleInstalled || saveOpInstalled;
+        return copyHookInstalled;
     }
 
     // v3.39 restrict replacement state (see header).
@@ -287,15 +288,12 @@ public class ThreadsVideoSave {
                 log("activity hook init error: " + t);
             }
         }
+        // 1.6bug2 (Zen): copy-link is the only trigger. Menu Save
+        // and Restrict stay stock — no save/restrict hooks.
         try {
-            installSaveHook();
+            installCopyHook();
         } catch (Throwable t) {
-            log("save hook init error: " + t);
-        }
-        try {
-            installRestrictHook();
-        } catch (Throwable t) {
-            log("restrict hook init error: " + t);
+            log("copy hook init error: " + t);
         }
     }
 
@@ -371,6 +369,113 @@ public class ThreadsVideoSave {
     // shape-discovered candidates (covers a future version where the
     // class name is obfuscated). Exactly one shape match per target
     // is required — ambiguity means "do not install that target".
+
+    // ---------- trigger: copy link (1.6bug2) ----------
+    // Copy once = save video; copy the same post again within
+    // 2 minutes = save audio (Douyin/X/Kuaishou pattern). The hook
+    // sits on CopyToClipboardUseCase itself, whose Media argument
+    // is bound to the exact post copied — no link re-parsing, no
+    // last-entry fallback, so no cross-post mixups. The original
+    // copy still runs (result untouched).
+    private static final long SECOND_COPY_WINDOW_MS = 120000;
+    private static final java.util.concurrent.ConcurrentHashMap<String, long[]>
+            lastCopy = new java.util.concurrent.ConcurrentHashMap<String, long[]>();
+
+    private static boolean resolveMediaClass() {
+        if (mediaClass != null) return true;
+        try {
+            ThreadsDexScan.Result r = ThreadsHook.scanResult;
+            String name = r != null ? r.mediaClassName : null;
+            if (name == null) name = MEDIA_CLASS;
+            mediaClass = Class.forName(name, false, loader);
+            return true;
+        } catch (Throwable t) {
+            log("copy hook: Media class not found: " + t);
+            return false;
+        }
+    }
+
+    private static void installCopyHook() {
+        if (copyHookInstalled) return;
+        try {
+            ThreadsDexScan.Result r = ThreadsHook.scanResult;
+            if (r == null) return; // retry after discovery
+            if (r.copyLinkCandidates.size() != 1) {
+                log("copy hook: " + r.copyLinkCandidates.size()
+                        + " candidates, not installing");
+                return;
+            }
+            if (!resolveMediaClass()) return;
+            resolveMediaIdMethod();
+            final ThreadsDexScan.MethodRef ref = r.copyLinkCandidates.get(0);
+            Class<?> cls = Class.forName(ref.className, false, loader);
+            Class<?>[] params = new Class<?>[ref.paramDescs.length];
+            for (int i = 0; i < params.length; i++) {
+                params[i] = resolveDesc(ref.paramDescs[i]);
+            }
+            ThreadsHook.hookWithParams(cls, ref.methodName, params,
+                    new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        onCopyTap(param);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            copyHookInstalled = true;
+            log("copy hook installed: " + ref.className + "."
+                    + ref.methodName + " media=" + mediaClass.getName());
+        } catch (Throwable t) {
+            log("copy hook failed: " + t);
+        }
+    }
+
+    private static Class<?> resolveDesc(String desc) throws Exception {
+        if ("Z".equals(desc)) return boolean.class;
+        if ("I".equals(desc)) return int.class;
+        if ("J".equals(desc)) return long.class;
+        String name = desc.substring(1, desc.length() - 1).replace('/', '.');
+        return Class.forName(name, false, loader);
+    }
+
+    private static void onCopyTap(XC_MethodHook.MethodHookParam param) {
+        if (param.args == null || param.args.length < 3) return;
+        Object media = param.args[2];
+        if (media == null || mediaClass == null
+                || !mediaClass.isInstance(media)) {
+            log("copy fired but no Media arg");
+            return;
+        }
+        String shortcode = null;
+        for (Object a : param.args) {
+            if (a instanceof String) {
+                String sc = extractShortcode((String) a);
+                if (sc != null) shortcode = sc;
+            }
+        }
+        String key = computeDedupKey(media, shortcode);
+        long now = System.currentTimeMillis();
+        boolean audio = false;
+        if (key != null) {
+            long[] prev = lastCopy.get(key);
+            if (prev != null) {
+                long dt = now - prev[0];
+                if (dt < 2000) return; // double-fire of one copy
+                if (dt < SECOND_COPY_WINDOW_MS && prev[1] == 0) audio = true;
+            }
+            lastCopy.put(key, new long[]{now, audio ? 1 : 0});
+            // Copy-triggered saves bypass the 60s tap dedup: the
+            // second copy is intentional (audio), a third is video.
+            recentSaves.remove(key);
+            recentAudioSaves.remove(key);
+        }
+        log("copy fired: mode=" + (audio ? "audio" : "video")
+                + " key=" + (key == null ? "null" : key.substring(0, Math.min(12, key.length()))));
+        if (audio) requestAudioSave(media, shortcode);
+        else requestSave(media, shortcode);
+    }
+
     private static void installSaveHook() {
         try {
             Class<?> repo = null;
@@ -808,6 +913,12 @@ public class ThreadsVideoSave {
     // one post in a session). Never throws.
     static String computeDedupKey(Object media, String shortcode) {
         try {
+            String tid = treeString(media, "id");
+            if (tid == null) tid = treeString(media, "code");
+            if (tid != null && tid.length() > 0) return "id:" + tid;
+        } catch (Throwable ignored) {
+        }
+        try {
             Method m = mediaIdMethod;
             if (m != null && media != null) {
                 Object v = m.invoke(media);
@@ -895,6 +1006,27 @@ public class ThreadsVideoSave {
         List<MediaProbe> bridgeProbes = new ArrayList<MediaProbe>();
         urls.addAll(extractPostModelVideoUrls(media, bridgeProbes));
         if (!urls.isEmpty()) return urls;
+        // 459 generic bridge: text_post_app_info -> reposted/quoted
+        try {
+            Object info = treeObject(media, "text_post_app_info");
+            Object[] holders = new Object[]{info, media};
+            String[] fields = new String[]{"reposted_post", "quoted_post",
+                    "quoted_attachment_post", "linked_inline_media"};
+            for (Object holder : holders) {
+                if (holder == null) continue;
+                for (String f : fields) {
+                    Object node = treeObject(holder, f);
+                    if (node == null || node == media) continue;
+                    urls.addAll(extractDirectVideoUrls(node));
+                    if (urls.isEmpty()) {
+                        Object inner = treeObject(node, "media");
+                        if (inner != null) urls.addAll(extractDirectVideoUrls(inner));
+                    }
+                    if (!urls.isEmpty()) return urls;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
         resolveNestedMediaAccessors();
         List<Object> nested = extractNestedMedias(media, nestedSingleAccessor,
                 nestedListAccessors, mediaClass);
@@ -987,6 +1119,119 @@ public class ThreadsVideoSave {
     // The Media's OWN videos: video_versions (best rendition) plus
     // each carousel child's best rendition. No nesting is followed
     // here — that is extractVideoUrls' job, one level up.
+
+    // ---------- generic Pando tree access (459) ----------
+    // 459's Media (X.ADo, XDTMediaDict) has no named accessors;
+    // fields are read by name-hash through (int)->X interface
+    // methods (C08 list / C0D string / BNA object in 459). Method
+    // names are obfuscated, so discover by shape at use time and
+    // validate by result. Hash = Java String.hashCode of field.
+    static String treeString(Object obj, String field) {
+        if (obj == null) return null;
+        for (Method m : obj.getClass().getMethods()) {
+            if (Modifier.isStatic(m.getModifiers())) continue;
+            if (m.getParameterTypes().length != 1
+                    || m.getParameterTypes()[0] != int.class) continue;
+            if (m.getReturnType() != String.class) continue;
+            try {
+                m.setAccessible(true);
+                Object v = m.invoke(obj, Integer.valueOf(field.hashCode()));
+                if (v instanceof String && ((String) v).length() > 0) {
+                    return (String) v;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    static List<?> treeList(Object obj, String field) {
+        if (obj == null) return null;
+        for (Method m : obj.getClass().getMethods()) {
+            if (Modifier.isStatic(m.getModifiers())) continue;
+            if (m.getParameterTypes().length != 1
+                    || m.getParameterTypes()[0] != int.class) continue;
+            if (!java.util.Collection.class.isAssignableFrom(m.getReturnType())) continue;
+            try {
+                m.setAccessible(true);
+                Object v = m.invoke(obj, Integer.valueOf(field.hashCode()));
+                if (v instanceof java.util.Collection
+                        && !((java.util.Collection<?>) v).isEmpty()) {
+                    return new ArrayList<Object>((java.util.Collection<?>) v);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    static Object treeObject(Object obj, String field) {
+        if (obj == null) return null;
+        for (Method m : obj.getClass().getMethods()) {
+            if (Modifier.isStatic(m.getModifiers())) continue;
+            if (m.getParameterTypes().length != 1
+                    || m.getParameterTypes()[0] != int.class) continue;
+            if (m.getReturnType() != Object.class) continue;
+            try {
+                m.setAccessible(true);
+                Object v = m.invoke(obj, Integer.valueOf(field.hashCode()));
+                if (v != null && !(v instanceof String)
+                        && !(v instanceof Number) && !(v instanceof Boolean)
+                        && !(v instanceof java.util.Collection)) {
+                    return v;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static String treeRenditionUrl(Object el) {
+        String u = treeString(el, "url");
+        if (u != null && u.startsWith("http")) return u;
+        return extractRenditionUrl(el);
+    }
+
+    private static List<String> extractTreeVideoUrls(Object media) {
+        List<String> urls = new ArrayList<String>();
+        try {
+            List<?> vv = treeList(media, "video_versions");
+            if (vv != null) {
+                String best = null;
+                long bestScore = -1;
+                for (int i = 0; i < vv.size(); i++) {
+                    String u = treeRenditionUrl(vv.get(i));
+                    if (u == null) continue;
+                    long score = i;
+                    String w = treeString(vv.get(i), "width");
+                    // width/height are ints in the tree; treeString
+                    // misses them, index order (ascending) decides.
+                    if (score >= bestScore) { bestScore = score; best = u; }
+                }
+                if (best != null) urls.add(best);
+            }
+            if (urls.isEmpty()) {
+                String dash = treeString(media, "video_dash_manifest");
+                if (dash != null) {
+                    String u = extractDashUrl(dash);
+                    if (u != null) urls.add(u);
+                }
+            }
+            List<?> kids = treeList(media, "carousel_media");
+            if (kids != null) {
+                for (Object kid : kids) {
+                    if (kid == null || urls.size() >= MAX_VIDEOS) continue;
+                    for (String u : extractTreeVideoUrls(kid)) {
+                        if (!urls.contains(u)) urls.add(u);
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            log("tree extract failed: " + t);
+        }
+        return urls;
+    }
+
     private static List<String> extractDirectVideoUrls(Object media) {
         List<String> urls = new ArrayList<String>();
         try {
@@ -1013,6 +1258,7 @@ public class ThreadsVideoSave {
         } catch (Throwable t) {
             log("extractVideoUrls failed: " + t);
         }
+        if (urls.isEmpty()) urls.addAll(extractTreeVideoUrls(media));
         return urls;
     }
 
@@ -2505,7 +2751,7 @@ public class ThreadsVideoSave {
             if (progressView == null) {
                 progressView = new TextView(a);
                 progressView.setTextColor(Color.WHITE);
-                progressView.setTextSize(13);
+                progressView.setTextSize(13); progressView.setSingleLine(false); progressView.setMaxLines(2); progressView.setGravity(Gravity.CENTER); progressView.setEllipsize(android.text.TextUtils.TruncateAt.END); // 1.6bug60
                 progressView.setPadding(dp(a, 14), dp(a, 8), dp(a, 14), dp(a, 8));
                 android.graphics.drawable.GradientDrawable bg =
                         new android.graphics.drawable.GradientDrawable();
@@ -2521,6 +2767,7 @@ public class ThreadsVideoSave {
             lp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
             lp.bottomMargin = dp(a, 96);
             ((ViewGroup) host).addView(progressView, lp);
+            if (host.getWidth() > 0) progressView.setMaxWidth((int) (host.getWidth() * 0.86f)); // 1.6bug60
             progressView.setText(text);
             progressShown = true;
         } catch (Throwable ignored) {

@@ -817,7 +817,6 @@ final class FacebookSave {
                     + identityTag(boundIdentity));
         }
         beginProgress();
-        DashSelection dashTranscodeSel = null;
         // DASH manifest URL first when present: split renditions
         // carry best quality; progressive may be video-only.
         // Newest manifest first: urls are oldest->newest capture
@@ -831,23 +830,15 @@ final class FacebookSave {
                     if (xml != null && xml.contains("<MPD")) {
                         DashSelection sel = parseDash(xml);
                         if (video && sel.video != null && sel.audio != null) {
-                            boolean dashMuxable = false;
-                            for (DashRep r : sel.videos) {
-                                if (codecRank(r) <= 1) {
-                                    dashMuxable = true; break;
-                                }
-                            }
-                            if (!dashMuxable) {
-                                // AV1-only manifest: progressive
-                                // same-video AVC/HEVC may exist;
-                                // transcode is last resort only.
-                                if (dashTranscodeSel == null) {
-                                    dashTranscodeSel = sel;
-                                }
-                                Diag.log("dash av1-only, "
-                                        + "try progressive muxable first");
-                                continue;
-                            }
+                            // 1.6bug4 quality-first: an AV1/VP9
+                            // manifest is saved via remux, never
+                            // stashed behind a possibly lower-res
+                            // progressive AVC rendition.
+                            Diag.log("dash quality-first selected codec="
+                                    + sel.video.codecs + " "
+                                    + sel.video.width + "x"
+                                    + sel.video.height + " bw="
+                                    + sel.video.bandwidth);
                             saveDashVideo(ctx, sel);
                             Diag.log("saved video=true via dash-manifest");
                             return;
@@ -863,18 +854,7 @@ final class FacebookSave {
                 }
             }
         }
-        try {
-            saveCandidates(ctx, urls, video);
-        } catch (Exception e) {
-            if (video && dashTranscodeSel != null) {
-                Diag.log("progressive failed, dash transcode "
-                        + "last resort: " + e);
-                saveDashVideo(ctx, dashTranscodeSel);
-                Diag.log("saved video=true via dash-transcode");
-                return;
-            }
-            throw e;
-        }
+        saveCandidates(ctx, urls, video);
     }
 
     private static String downloadText(String url) throws Exception {
@@ -914,6 +894,30 @@ final class FacebookSave {
         if (codec.startsWith("av01") || codec.startsWith("vp09")
                 || codec.startsWith("vp08")) return 9;
         return 2;
+    }
+    // 1.6bug4 quality-first (Zen: picture quality first, never
+    // downgrade 1080 AV1 to 720 AVC to avoid remux/transcode).
+    // Area decides across codecs; codec only breaks an equal-area
+    // tie, where muxable AVC/HEVC wins because no remux is needed.
+    private static int qualityFirstCompare(Cand a, Cand b) {
+        if (a.area() != b.area()) return a.area() > b.area() ? -1 : 1;
+        int ra = codecRankStr(a.codecV) >= 9 ? 1 : 0;
+        int rb = codecRankStr(b.codecV) >= 9 ? 1 : 0;
+        if (ra != rb) return ra - rb;
+        if (a.size != b.size) return a.size > b.size ? -1 : 1;
+        int ca = codecRankStr(a.codecV), cb = codecRankStr(b.codecV);
+        if (ca != cb) return ca - cb;
+        if (a.hasA != b.hasA) return a.hasA ? -1 : 1;
+        return 0;
+    }
+    // Higher-area AV1/VP9 beats lower-area muxable; equal area
+    // keeps the muxable rendition (no remux needed).
+    private static Cand pickQualityFirst(Cand bestMuxable,
+            Cand bestAny) {
+        if (bestAny == null) return bestMuxable;
+        if (bestMuxable == null) return bestAny;
+        return bestAny.area() > bestMuxable.area()
+                ? bestAny : bestMuxable;
     }
     private static boolean sameGroup(Cand target, Cand c) {
         if (target == c || target.url.equals(c.url)) return true;
@@ -1316,7 +1320,7 @@ final class FacebookSave {
             for (Cand c : cands) {
                 if (!c.probed || !c.hasV
                         || !g.memberUrls.contains(c.url)) continue;
-                if (c.size <= 0 || c.size > 6L * 1024 * 1024) continue;
+                if (c.size <= 0 || c.size > 20L * 1024 * 1024) continue;
                 if (small == null || c.size < small.size) small = c;
             }
             if (small == null) continue;
@@ -1436,7 +1440,7 @@ final class FacebookSave {
         for (Cand c : cands) {
             if (!c.probed || !c.hasV
                     || !g.memberUrls.contains(c.url)) continue;
-            if (c.size <= 0 || c.size > 6L * 1024 * 1024) continue;
+            if (c.size <= 0 || c.size > 20L * 1024 * 1024) continue;
             if (small == null || c.size < small.size) small = c;
         }
         return small;
@@ -1502,6 +1506,9 @@ final class FacebookSave {
             if (g == top || g.bestMuxable == null) continue;
             if (Math.abs(g.dur - top.dur) > 300) continue;
             Cand r = g.bestMuxable;
+            // 1.6bug4 quality-first: never merge a lower-res
+            // muxable donor over a higher-res AV1/VP9 target.
+            if (r.area() < top.bestAny.area()) continue;
             if (r.width <= 0 || r.height <= 0
                     || top.bestAny.width <= 0
                     || top.bestAny.height <= 0) continue;
@@ -1602,8 +1609,14 @@ final class FacebookSave {
                     + " sustained=" + Math.round(g.sustainedScore)
                     + " combined=" + g.combined
                     + " mate=" + (g.audioMate != null)
-                    + " best=" + r.codecV + " " + r.width + "x"
-                    + r.height + " size=" + r.size);
+                    + " bestAny=" + (g.bestAny == null ? "none"
+                            : g.bestAny.codecV + " " + g.bestAny.width
+                            + "x" + g.bestAny.height)
+                    + " bestMuxable=" + (g.bestMuxable == null ? "none"
+                            : g.bestMuxable.codecV + " "
+                            + g.bestMuxable.width + "x"
+                            + g.bestMuxable.height)
+                    + " size=" + r.size);
         }
         Group top = groups.get(0);
         // Ambiguous nested-share cluster: resolve internally by
@@ -1652,43 +1665,50 @@ final class FacebookSave {
                 }
             }
             if (top.bestMuxable != null) {
+                // 1.6bug4: a lower-res muxable find does not
+                // downgrade a higher-res AV1/VP9 bestAny; the
+                // quality-first pick below decides by area.
                 Diag.log("muxable found by targeted probe codec="
                         + top.bestMuxable.codecV + " "
                         + top.bestMuxable.width + "x"
-                        + top.bestMuxable.height);
+                        + top.bestMuxable.height
+                        + " bestAny=" + top.bestAny.codecV + " "
+                        + top.bestAny.width + "x"
+                        + top.bestAny.height);
             }
         }
-        if (top.bestMuxable == null) {
-            mergeMuxableDonor(ctx, top, groups, cands);
-        }
-        Cand target = top.bestMuxable != null
-                ? top.bestMuxable : top.bestAny;
-        boolean transcodeTarget = top.bestMuxable == null;
-        if (transcodeTarget) {
-            Diag.log("no avc/hevc in selected group, transcode codec="
-                    + target.codecV + " " + target.width + "x"
-                    + target.height + " size=" + target.size);
-        }
+        // 1.6bug4 quality first (Zen): area decides across
+        // codecs. A higher-res AV1/VP9 target is remuxed, never
+        // downgraded to a lower-res AVC/HEVC rendition; equal
+        // area prefers muxable (no remux needed).
+        Cand target = pickQualityFirst(top.bestMuxable, top.bestAny);
+        boolean remuxTarget = codecRankStr(target.codecV) >= 9;
+        Diag.log("quality-first selected codec=" + target.codecV
+                + " " + target.width + "x" + target.height
+                + " size=" + target.size
+                + " mode=" + (remuxTarget ? "transcode-avc" : "mux")
+                + " bestAny=" + (top.bestAny == null ? "none"
+                        : top.bestAny.codecV + " " + top.bestAny.width
+                        + "x" + top.bestAny.height)
+                + " bestMuxable=" + (top.bestMuxable == null ? "none"
+                        : top.bestMuxable.codecV + " "
+                        + top.bestMuxable.width + "x"
+                        + top.bestMuxable.height));
         List<Cand> attempts = new ArrayList<Cand>();
         Cand audioMate = top.audioMate;
         for (Cand c : cands) {
             if (!c.probed || !top.memberUrls.contains(c.url)) continue;
-            if (c.hasV && (codecRankStr(c.codecV) < 9
-                    || transcodeTarget)) attempts.add(c);
+            // All codecs are attempts now; AV1/VP9 go through
+            // remux. Without an audio mate only combined
+            // renditions can succeed, so split ones must not
+            // eat the bounded attempt slots.
+            if (c.hasV && (audioMate != null || c.hasA)) {
+                attempts.add(c);
+            }
         }
         Collections.sort(attempts, new Comparator<Cand>() {
             public int compare(Cand a, Cand b) {
-                int ra = codecRankStr(a.codecV) >= 9 ? 1 : 0;
-                int rb = codecRankStr(b.codecV) >= 9 ? 1 : 0;
-                if (ra != rb) return ra - rb;
-                // Best muxable quality first (area, then size);
-                // codec/combined only break near-ties.
-                if (a.area() != b.area()) return a.area() > b.area() ? -1 : 1;
-                if (a.size != b.size) return a.size > b.size ? -1 : 1;
-                int ca = codecRankStr(a.codecV), cb = codecRankStr(b.codecV);
-                if (ca != cb) return ca - cb;
-                if (a.hasA != b.hasA) return a.hasA ? -1 : 1;
-                return 0;
+                return qualityFirstCompare(a, b);
             }
         });
         Diag.log("selected group identity=" + identityTag(target.identity)
@@ -1739,26 +1759,53 @@ final class FacebookSave {
                         } else {
                         if (codecRankStr(v.codecV) >= 9
                                 || needsTranscode(videoMime(vFile))) {
-                            File[] te = transcodeAndEnhance(ctx, vFile);
-                            avcFile = te[0];
-                            File loud = te[1];
-                            File out = new File(ctx.getCacheDir(),
+                            // 1.6bug20: same-res AVC already
+                            // preferred in selection; only AV1/VP9
+                            // here, transcode to AVC same res
+                            // first, remux only as fallback.
+                            try {
+                                File[] te = transcodeAndEnhance(ctx, vFile);
+                                avcFile = te[0];
+                                File loud = te[1];
+                                File out = new File(ctx.getCacheDir(),
+                                        "zen_fb_out_"
+                                        + System.currentTimeMillis() + ".mp4");
+                                try {
+                                    noteOverall(95, "Zen：合成视频", -1);
+                                    muxVideoWithAudio(avcFile, loud, out);
+                                    validateAv(out, true, true);
+                                    validateDur(out, durationMs(vFile));
+                                    recordVideo(v.url, durationMs(vFile),
+                                            "transcode-avc");
+                                    saveToGallery(ctx, out, "Facebook_"
+                                            + stamp() + ".mp4");
+                                    Diag.log("saved video=true via "
+                                            + "combined transcode-avc codec="
+                                            + v.codecV);
+                                    return;
+                                } finally { out.delete(); loud.delete(); }
+                            } catch (Throwable te2) {
+                                Diag.log("transcode failed, remux: "
+                                        + te2);
+                            }
+                            File loudR = enhanceToFile(ctx, vFile);
+                            File outR = new File(ctx.getCacheDir(),
                                     "zen_fb_out_"
                                     + System.currentTimeMillis() + ".mp4");
                             try {
                                 noteOverall(95, "Zen：合成视频", -1);
-                                muxVideoWithAudio(avcFile, loud, out);
-                                validateAv(out, true, true);
-                                validateDur(out, durationMs(vFile));
+                                remuxVideoWithAudio(vFile, loudR, outR);
+                                validateAv(outR, true, true);
+                                validateDur(outR, durationMs(vFile));
                                 recordVideo(v.url, durationMs(vFile),
-                                        "transcode");
-                                saveToGallery(ctx, out, "Facebook_"
+                                        "remux-fallback");
+                                saveToGallery(ctx, outR, "Facebook_"
                                         + stamp() + ".mp4");
                                 Diag.log("saved video=true via "
-                                        + "combined transcode codec="
+                                        + "combined remux-fallback codec="
                                         + v.codecV);
                                 return;
-                            } finally { out.delete(); loud.delete(); }
+                            } finally { outR.delete(); loudR.delete(); }
                         }
                         saveCombinedVideo(ctx, vFile, v.url);
                         return;
@@ -1799,10 +1846,37 @@ final class FacebookSave {
                         throw new Exception("video rendition invalid");
                     }
                     File muxFile = vFile;
+                    boolean remuxed = false;
                     if (codecRankStr(v.codecV) >= 9
                             || needsTranscode(videoMime(vFile))) {
-                        avcFile = transcodeToAvc(ctx, vFile);
-                        muxFile = avcFile;
+                        // 1.6bug20: transcode AV1/VP9 to AVC
+                        // same res first, remux fallback only.
+                        try {
+                            avcFile = transcodeToAvc(ctx, vFile);
+                            muxFile = avcFile;
+                        } catch (Throwable te2) {
+                            Diag.log("transcode failed, remux: "
+                                    + te2);
+                            File outR = new File(ctx.getCacheDir(),
+                                    "zen_fb_out_"
+                                    + System.currentTimeMillis() + ".mp4");
+                            try {
+                                noteOverall(95, "Zen：合成视频", -1);
+                                remuxVideoWithAudio(vFile, loudAudio, outR);
+                                validateAv(outR, true, true);
+                                validateDur(outR, v.dur > 0 ? v.dur
+                                        : durationMs(vFile));
+                                recordVideo(v.url, v.dur > 0 ? v.dur
+                                        : durationMs(vFile),
+                                        "remux-fallback");
+                                saveToGallery(ctx, outR, "Facebook_"
+                                        + stamp() + ".mp4");
+                                Diag.log("saved video=true via split "
+                                        + "remux-fallback codec="
+                                        + v.codecV);
+                                return;
+                            } finally { outR.delete(); }
+                        }
                     }
                     noteOverall(95, "Zen：合成视频", -1);
                     File out = new File(ctx.getCacheDir(),
@@ -1832,6 +1906,23 @@ final class FacebookSave {
                             || em.contains("transcode encoder stalled")) {
                         Diag.log("transcode stall: no further "
                                 + "rendition retries");
+                        // Never leave the user with nothing:
+                        // save the downloaded original as-is.
+                        try {
+                            if (vFile.exists() && isMp4(vFile)
+                                    && hasTrack(vFile, "video/")) {
+                                saveToGallery(ctx, vFile,
+                                        "Facebook_" + stamp()
+                                        + ".mp4");
+                                Diag.log("saved video=true via "
+                                        + "original fallback codec="
+                                        + v.codecV);
+                                return;
+                            }
+                        } catch (Throwable fb) {
+                            Diag.log("original fallback failed: "
+                                    + fb);
+                        }
                         break;
                     }
                 } finally {
@@ -1895,12 +1986,79 @@ final class FacebookSave {
         return loud;
     }
 
+    // 1.6bug20 (same rule as IG bug18): highest area wins and
+    // resolution never drops; equal area already preferred AVC
+    // in selection, so reaching here means only AV1/VP9 at this
+    // resolution. Transcode to AVC at the same resolution first
+    // (Zen's phone has no AV1 hardware decode: remuxed AV1
+    // stutters / loses A/V sync), remux only as fallback on
+    // transcode stall/failure, original file last so a save is
+    // never empty-handed.
+    private static void saveRemuxOrTranscode(Context ctx, File vFile,
+            File loud, String url, long dur, String via)
+            throws Exception {
+        File out = new File(ctx.getCacheDir(),
+                "zen_fb_out_" + System.currentTimeMillis() + ".mp4");
+        File avc = null;
+        try {
+            try {
+                avc = transcodeToAvc(ctx, vFile);
+                noteOverall(95, "Zen：合成视频", -1);
+                muxVideoWithAudio(avc, loud, out);
+                validateAv(out, true, true);
+                validateDur(out, dur);
+                recordVideo(url, dur, "transcode-avc");
+                saveToGallery(ctx, out,
+                        "Facebook_" + stamp() + ".mp4");
+                Diag.log("saved video=true via " + via
+                        + " transcode-avc");
+                return;
+            } catch (Throwable te) {
+                Diag.log(via + " transcode failed, remux: " + te);
+            }
+            try {
+                if (out.exists()) out.delete();
+                noteOverall(95, "Zen：合成视频", -1);
+                remuxVideoWithAudio(vFile, loud, out);
+                validateAv(out, true, true);
+                validateDur(out, dur);
+                recordVideo(url, dur, "remux-fallback");
+                saveToGallery(ctx, out,
+                        "Facebook_" + stamp() + ".mp4");
+                Diag.log("saved video=true via " + via
+                        + " remux-fallback");
+                return;
+            } catch (Throwable re) {
+                Diag.log(via + " remux failed, "
+                        + "original fallback: " + re);
+                recordVideo(url, dur, "original");
+                saveToGallery(ctx, vFile,
+                        "Facebook_" + stamp() + ".mp4");
+                Diag.log("saved video=true via " + via
+                        + " original fallback");
+            }
+        } finally {
+            if (avc != null) avc.delete();
+            out.delete();
+        }
+    }
+    // Legacy area bonus: 1080p scores ~12 above 720p, so a
+    // higher-res AV1/VP9 beats a lower-res muxable rendition of
+    // similar binding strength; unknown dims score 0.
+    private static int legacyAreaScore(Cand c) {
+        long area = c.area();
+        if (area <= 0) return 0;
+        double v = 12.0 * Math.log(area / 230400.0) / Math.log(2.0);
+        return (int) Math.max(-12, Math.min(36, Math.round(v)));
+    }
+
     // Proven pairing fallback (test5/test6 behaviour, bounded):
-    // download a muxable/unknown video candidate, read its real
-    // duration with the extractor, then pair an audio-only mate
-    // by identity or tight duration. Known vp09/av01 video-only
-    // candidates are skipped; at most 3 video candidates and 8
-    // small audio probes, then fail -- never scan the cluster.
+    // download a video candidate, read its real duration with
+    // the extractor, then pair an audio-only mate by identity
+    // or tight duration. 1.6bug4 quality-first: AV1/VP9 are
+    // remuxed, and sorting is area-aware so a lower-res muxable
+    // rendition does not beat a higher-res AV1/VP9 one. At most
+    // 3 video candidates, then fail -- never scan the cluster.
     private static void saveCandidatesLegacy(Context ctx,
             List<Cand> cands) throws Exception {
         List<Cand> videos = new ArrayList<Cand>();
@@ -1908,20 +2066,33 @@ final class FacebookSave {
             if (c.probed && !c.hasV) continue;
             videos.add(c);
         }
-        // Recency/hits first (menu-bound media), not largest file.
+        // Binding (recency/hits/combined) plus area where dims
+        // are known; muxable is only a small tie bonus now, so
+        // 1080 AV1 outranks 720 AVC at similar binding strength
+        // and equal-area AVC still wins (no remux needed).
         Collections.sort(videos, new Comparator<Cand>() {
             public int compare(Cand a, Cand b) {
                 int sa = a.order + Math.min(20, a.hits) * 4
-                        + (a.hasA ? 30 : 0)
-                        + (codecRankStr(a.codecV) < 9 ? 10 : 0);
+                        + (a.hasA ? 30 : 0) + legacyAreaScore(a)
+                        + (codecRankStr(a.codecV) < 9 ? 2 : 0);
                 int sb = b.order + Math.min(20, b.hits) * 4
-                        + (b.hasA ? 30 : 0)
-                        + (codecRankStr(b.codecV) < 9 ? 10 : 0);
+                        + (b.hasA ? 30 : 0) + legacyAreaScore(b)
+                        + (codecRankStr(b.codecV) < 9 ? 2 : 0);
                 if (sa != sb) return sb - sa;
+                if (a.area() != b.area()) {
+                    return a.area() > b.area() ? -1 : 1;
+                }
                 return a.size == b.size ? 0 : (a.size > b.size ? -1 : 1);
             }
         });
         if (videos.isEmpty()) videos.addAll(cands);
+        if (!videos.isEmpty()) {
+            Cand first = videos.get(0);
+            Diag.log("legacy quality-first first codec=" + first.codecV
+                    + " " + first.width + "x" + first.height
+                    + " combined=" + first.hasA
+                    + " candidates=" + videos.size());
+        }
         Exception lastError = null;
         int maxV = Math.min(3, videos.size());
         for (int vi = 0; vi < maxV; vi++) {
@@ -1929,7 +2100,6 @@ final class FacebookSave {
             File vFile = new File(ctx.getCacheDir(),
                     "zen_fb_v_" + System.currentTimeMillis()
                     + "_" + vi + ".mp4");
-            File avcFile = null;
             try {
                 noteOverall(progFloor, "Zen：下载候选视频 "
                         + (vi + 1) + "/" + maxV, -1);
@@ -1940,41 +2110,27 @@ final class FacebookSave {
                 boolean hasA = hasTrack(vFile, "audio/");
                 if (!hasV) throw new Exception("no video track");
                 String vMime = videoMime(vFile);
-                File muxFile = vFile;
-                if (needsTranscode(vMime)) {
-                    // Transcode ONCE before any audio work; test8
-                    // enhanced audio 8x then mux-rejected av01.
-                    avcFile = transcodeToAvc(ctx, vFile);
-                    muxFile = avcFile;
-                }
+                // 1.6bug4: AV1/VP9 remux first (loudness audio
+                // alongside), transcode only on remux failure,
+                // original file on transcode stall/failure.
+                boolean needsRemux = needsTranscode(vMime)
+                        || codecRankStr(big.codecV) >= 9;
+                Diag.log("legacy candidate codec=" + big.codecV
+                        + " mime=" + vMime + " " + big.width + "x"
+                        + big.height + " combined=" + hasA
+                        + " mode=" + (needsRemux ? "transcode-avc" : "mux"));
                 if (hasA) {
-                    if (avcFile == null) {
+                    if (!needsRemux) {
                         saveCombinedVideo(ctx, vFile, big.url);
                     } else {
-                        File loud;
-                        if (avcFile != null) {
-                            // avcFile already done above; loudness
-                            // alone (legacy path transcodes first
-                            // to validate codec before audio work).
-                            loud = enhanceToFile(ctx, vFile);
-                        } else {
-                            loud = enhanceToFile(ctx, vFile);
-                        }
-                        File out = new File(ctx.getCacheDir(),
-                                "zen_fb_out_"
-                                + System.currentTimeMillis() + ".mp4");
+                        File loud = enhanceToFile(ctx, vFile);
                         try {
-                            noteOverall(95, "Zen：合成视频", -1);
-                            muxVideoWithAudio(muxFile, loud, out);
-                            validateAv(out, true, true);
-                            validateDur(out, durationMs(vFile));
-                            recordVideo(big.url, durationMs(vFile),
-                                    "transcode");
-                            saveToGallery(ctx, out, "Facebook_"
-                                    + stamp() + ".mp4");
-                            Diag.log("saved video=true via legacy "
-                                    + "combined transcode mime=" + vMime);
-                        } finally { out.delete(); loud.delete(); }
+                            saveRemuxOrTranscode(ctx, vFile, loud,
+                                    big.url, durationMs(vFile),
+                                    "legacy combined codec="
+                                    + big.codecV + " " + big.width
+                                    + "x" + big.height);
+                        } finally { loud.delete(); }
                     }
                     return;
                 }
@@ -2024,12 +2180,20 @@ final class FacebookSave {
                             loud = enhanceToFile(ctx, aFile);
                             loudByDur.put(aDur, loud);
                         }
+                        if (needsRemux) {
+                            saveRemuxOrTranscode(ctx, vFile, loud,
+                                    big.url, vDur,
+                                    "legacy pairing codec=" + big.codecV
+                                    + " " + big.width + "x"
+                                    + big.height);
+                            return;
+                        }
                         File out = new File(ctx.getCacheDir(),
                                 "zen_fb_out_"
                                 + System.currentTimeMillis() + ".mp4");
                         try {
                             noteOverall(95, "Zen：合成视频", -1);
-                            muxVideoWithAudio(muxFile, loud, out);
+                            muxVideoWithAudio(vFile, loud, out);
                             validateAv(out, true, true);
                             validateDur(out, vDur);
                             recordVideo(big.url, vDur, "split");
@@ -2060,7 +2224,6 @@ final class FacebookSave {
                         + " failed: " + e);
             } finally {
                 vFile.delete();
-                if (avcFile != null) avcFile.delete();
             }
         }
         throw lastError != null ? lastError
@@ -2387,16 +2550,12 @@ private static DashSelection parseDash(String xml) throws Exception {
             }
             event = p.next();
         }
+        // 1.6bug4 quality-first: area first, then bandwidth,
+        // across codecs; codec rank only breaks exact ties.
+        // A 1080 AV1 rendition outranks 720 AVC and is remuxed.
         Collections.sort(sel.videos, new Comparator<DashRep>() {
             public int compare(DashRep a, DashRep b) {
-                int ra = codecRank(a), rb = codecRank(b);
-                if (ra != rb) return ra - rb;
-                long pa = (long) a.width * a.height;
-                long pb = (long) b.width * b.height;
-                if (pa != pb) return pa > pb ? -1 : 1;
-                if (a.bandwidth != b.bandwidth)
-                    return a.bandwidth > b.bandwidth ? -1 : 1;
-                return 0;
+                return qualityFirstDashCompare(a, b);
             }
         });
         sel.video = sel.videos.isEmpty() ? null : sel.videos.get(0);
@@ -2425,6 +2584,21 @@ private static long parseLong(String s) {
         } catch (Throwable t) {
             return 0;
         }
+    }
+
+private static int qualityFirstDashCompare(DashRep a, DashRep b) {
+        long pa = (long) a.width * a.height;
+        long pb = (long) b.width * b.height;
+        if (pa != pb) return pa > pb ? -1 : 1;
+        // 1.6bug20 (same rule as IG bug18): equal area prefers
+        // AVC before bandwidth, so a same-res AVC rendition is
+        // saved directly instead of transcoding AV1.
+        int ra = codecRank(a), rb = codecRank(b);
+        if (ra != rb) return ra - rb;
+        if (a.bandwidth != b.bandwidth) {
+            return a.bandwidth > b.bandwidth ? -1 : 1;
+        }
+        return 0;
     }
 
 private static int codecRank(DashRep r) {
@@ -2466,24 +2640,15 @@ private static void saveDashVideo(Context ctx, DashSelection sel)
         File aTmp = new File(ctx.getCacheDir(), "zen_fb_dash_a_" + stamp + ".mp4");
         File loudAudio = new File(ctx.getCacheDir(), "zen_fb_dash_loud_" + stamp + ".m4a");
         File out = new File(ctx.getCacheDir(), "zen_fb_dash_out_" + stamp + ".mp4");
-        // test22: never download AV1 renditions the muxer will
-        // reject (diag: 8 AV1 attempts, bw up to 11Mbps, all fail).
-        // No AVC/HEVC in manifest -> fail fast to progressive URL.
-        java.util.List<DashRep> muxable = new ArrayList<DashRep>();
-        for (DashRep r : sel.videos) if (codecRank(r) <= 1) muxable.add(r);
-        boolean dashTranscode = muxable.isEmpty();
-        if (dashTranscode) {
-            // Only av01/vp9 in manifest: download best + transcode
-            // to AVC (test9) instead of failing to progressive.
-            Diag.log("dash no avc/hevc, transcode best rendition");
-            muxable.add(sel.videos.get(0));
-        }
-        sel.videos = muxable;
-        sel.video = muxable.get(0);
-        final File[] dashLoudBox = new File[1];
+        // 1.6bug4 quality-first: attempts stay area-first across
+        // codecs (parseDash sort). AV1/VP9 renditions are included
+        // and remuxed, never filtered down to a lower-res muxable
+        // AVC/HEVC rendition.
         Diag.log("dash selected codec=" + sel.video.codecs + " "
                 + sel.video.width + "x" + sel.video.height
-                + " bw=" + sel.video.bandwidth);
+                + " bw=" + sel.video.bandwidth
+                + " mode=" + (codecRank(sel.video) >= 9
+                        ? "transcode-avc" : "mux"));
         try {
             // Parallel: audio + best video rendition together.
             final Exception[] dlErr = new Exception[1];
@@ -2504,23 +2669,11 @@ private static void saveDashVideo(Context ctx, DashSelection sel)
             if (!isMp4(aTmp) || !hasTrack(aTmp, "audio/")) {
                 throw new Exception("dash audio rendition invalid");
             }
+            // Loudness is mandatory; original audio only on
+            // enhancement failure.
             double gain = -1;
             File audioForMux = null;
-            // When transcode is unavoidable, loudness runs in
-            // parallel with it (started here, joined in attempt).
-            Thread dashLoudThread = null;
-            if (dashTranscode) {
-                dashLoudThread = new Thread(new Runnable() {
-                    public void run() {
-                        try {
-                            dashLoudBox[0] = enhanceToFile(ctx, aTmp);
-                        } catch (Throwable ignored) {}
-                    }
-                }, "zen-fb-loudness");
-                dashLoudThread.start();
-            }
             try {
-                if (dashTranscode) throw new Exception("parallel");
                 gain = enhanceAudio(ctx, aTmp, loudAudio);
                 if (gain > 0 && hasTrack(loudAudio, "audio/")) {
                     audioForMux = loudAudio;
@@ -2528,16 +2681,11 @@ private static void saveDashVideo(Context ctx, DashSelection sel)
             } catch (Throwable t) {
                 Diag.log("dash loudness failed, original audio mux: " + t);
             }
-            if (audioForMux == null && !dashTranscode) {
+            if (audioForMux == null) {
                 extractAudioTrack(aTmp, loudAudio);
                 audioForMux = loudAudio;
             }
             Diag.log("dash video loudness gain=" + gain);
-            // Try ranked renditions best-first; a codec the muxer
-            // rejects (e.g. AV1 on Android 10) falls through to the
-            // next representation instead of failing the whole save.
-            // Video samples are copied as-is: MP4 is only the
-            // container, picture quality is untouched.
             Exception lastError = null;
             List<DashRep> attempts = sel.videos.isEmpty()
                     ? Collections.singletonList(sel.video) : sel.videos;
@@ -2550,40 +2698,31 @@ private static void saveDashVideo(Context ctx, DashSelection sel)
                     if (!isMp4(vTmp) || !hasTrack(vTmp, "video/")) {
                         throw new Exception("dash video rendition invalid");
                     }
-                    File muxSrc = vTmp;
-                    File dashAvc = null;
-                    try {
-                    if (dashTranscode
+                    if (codecRank(rep) >= 9
                             || needsTranscode(videoMime(vTmp))) {
-                        dashAvc = transcodeToAvc(ctx, vTmp);
-                        muxSrc = dashAvc;
-                        if (dashLoudThread != null) {
-                            dashLoudThread.join();
-                            if (dashLoudBox[0] != null) {
-                                audioForMux = dashLoudBox[0];
-                            }
-                        }
-                        if (audioForMux == null) {
-                            extractAudioTrack(aTmp, loudAudio);
-                            audioForMux = loudAudio;
-                        }
+                        // Remux untouched first; transcode only
+                        // on remux failure; original (video-only
+                        // split file) on transcode stall/failure.
+                        saveRemuxOrTranscode(ctx, vTmp, audioForMux,
+                                rep.url, durationMs(vTmp),
+                                "dash codec=" + rep.codecs + " "
+                                + rep.width + "x" + rep.height
+                                + " bw=" + rep.bandwidth);
+                        return;
                     }
                     if (out.exists()) out.delete();
                     noteOverall(95, "Zen：合成视频", -1);
-                    muxVideoWithAudio(muxSrc, audioForMux, out);
+                    muxVideoWithAudio(vTmp, audioForMux, out);
                     validateAv(out, true, true);
                     validateDur(out, durationMs(vTmp));
-                    String ts = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
-                            .format(new Date());
                     recordVideo(rep.url, durationMs(vTmp), "dash");
-                    saveToGallery(ctx, out, "Facebook_" + ts + ".mp4");
+                    saveToGallery(ctx, out, "Facebook_" + stamp()
+                            + ".mp4");
                     Diag.log("dash video saved attempt=" + (i + 1)
                             + " codec=" + rep.codecs + " " + rep.width
-                            + "x" + rep.height + " bw=" + rep.bandwidth);
+                            + "x" + rep.height + " bw=" + rep.bandwidth
+                            + " mode=mux");
                     return;
-                    } finally {
-                        if (dashAvc != null) dashAvc.delete();
-                    }
                 } catch (Throwable t) {
                     lastError = t instanceof Exception
                             ? (Exception) t : new Exception(String.valueOf(t));
@@ -2597,7 +2736,6 @@ private static void saveDashVideo(Context ctx, DashSelection sel)
             vTmp.delete();
             aTmp.delete();
             loudAudio.delete();
-            if (dashLoudBox[0] != null) dashLoudBox[0].delete();
             out.delete();
         }
     }
@@ -2706,6 +2844,13 @@ private static String videoMime(File file) {
         } finally { ex.release(); }
         return null;
     }
+    // 1.6bug5: remux extracted to shared Mp4Remux (IG/Bili reuse).
+    private static void remuxVideoWithAudio(File videoFile,
+            File audioFile, File out) throws Exception {
+        Mp4Remux.remuxVideoWithAudio(videoFile, audioFile, out);
+        Diag.log("remux done size=" + out.length());
+    }
+
     private static boolean needsTranscode(String mime) {
         return mime != null && (mime.contains("av01")
                 || mime.contains("vp9") || mime.contains("vp8"));
@@ -2717,365 +2862,18 @@ private static String videoMime(File file) {
     // timeout instead of hanging. Caller deletes returned file.
     private static File transcodeToAvc(Context ctx, File in)
             throws Exception {
-        MediaExtractor ex = new MediaExtractor();
-        ex.setDataSource(in.getAbsolutePath());
-        int track = -1;
-        MediaFormat srcFmt = null;
-        for (int i = 0; i < ex.getTrackCount(); i++) {
-            MediaFormat f = ex.getTrackFormat(i);
-            String mime = f.getString(MediaFormat.KEY_MIME);
-            if (mime != null && mime.startsWith("video/")) {
-                track = i; srcFmt = f; break;
-            }
-        }
-        if (track < 0) { ex.release(); throw new Exception("no video track"); }
-        ex.selectTrack(track);
-        String mime = srcFmt.getString(MediaFormat.KEY_MIME);
-        int width = srcFmt.getInteger(MediaFormat.KEY_WIDTH) & ~1;
-        int height = srcFmt.getInteger(MediaFormat.KEY_HEIGHT) & ~1;
-        long durUs = srcFmt.containsKey(MediaFormat.KEY_DURATION)
-                ? srcFmt.getLong(MediaFormat.KEY_DURATION) : 0;
-        int fps = 30;
-        try {
-            if (srcFmt.containsKey(MediaFormat.KEY_FRAME_RATE)) {
-                fps = Math.round(srcFmt.getFloat(
-                        MediaFormat.KEY_FRAME_RATE));
-            }
-        } catch (Throwable t) {
-            try { fps = srcFmt.getInteger(MediaFormat.KEY_FRAME_RATE); }
-            catch (Throwable ignored) {}
-        }
-        fps = Math.max(15, Math.min(60, fps));
-        long bitrate = 0;
-        if (srcFmt.containsKey(MediaFormat.KEY_BIT_RATE)) {
-            bitrate = srcFmt.getInteger(MediaFormat.KEY_BIT_RATE);
-        }
-        if (bitrate <= 0 && durUs > 0) {
-            bitrate = in.length() * 8L * 1000000L / durUs;
-        }
-        // AV1/VP9 are more efficient than AVC: give headroom.
-        bitrate = Math.max(500000,
-                Math.min(20000000, bitrate * 18 / 10));
-        int rotation = rotationDegrees(srcFmt);
-        Diag.log("transcode start mime=" + mime + " " + width + "x"
-                + height + " fps=" + fps + " bitrate=" + bitrate
-                + " durMs=" + (durUs / 1000));
-        noteOverall(72, "Zen：转码视频", -1);
-
-        MediaCodec decoder = MediaCodec.createDecoderByType(mime);
-        try {
-            srcFmt.setInteger(MediaFormat.KEY_PRIORITY, 1);
-            srcFmt.setInteger("operating-rate", Integer.MAX_VALUE);
-        } catch (Throwable ignored) {}
-        decoder.configure(srcFmt, null, null, 0);
-
-        MediaCodec encoder = MediaCodec.createEncoderByType("video/avc");
-        int colorFormat = MediaCodecInfo.CodecCapabilities
-                .COLOR_FormatYUV420SemiPlanar;
-        try {
-            int[] formats = encoder.getCodecInfo()
-                    .getCapabilitiesForType("video/avc").colorFormats;
-            boolean semi = false, planar = false, flex = false;
-            for (int f : formats) {
-                if (f == MediaCodecInfo.CodecCapabilities
-                        .COLOR_FormatYUV420SemiPlanar) semi = true;
-                if (f == MediaCodecInfo.CodecCapabilities
-                        .COLOR_FormatYUV420Planar) planar = true;
-                if (f == MediaCodecInfo.CodecCapabilities
-                        .COLOR_FormatYUV420Flexible) flex = true;
-            }
-            colorFormat = semi ? MediaCodecInfo.CodecCapabilities
-                    .COLOR_FormatYUV420SemiPlanar
-                    : planar ? MediaCodecInfo.CodecCapabilities
-                    .COLOR_FormatYUV420Planar
-                    : MediaCodecInfo.CodecCapabilities
-                    .COLOR_FormatYUV420Flexible;
-            Diag.log("transcode encoder colorFormat=" + colorFormat
-                    + " flex=" + flex);
-        } catch (Throwable ignored) {}
-        MediaFormat encFmt = MediaFormat.createVideoFormat(
-                "video/avc", width, height);
-        encFmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, colorFormat);
-        encFmt.setInteger(MediaFormat.KEY_BIT_RATE, (int) bitrate);
-        encFmt.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
-        encFmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
-        if (colorFormat != MediaCodecInfo.CodecCapabilities
-                .COLOR_FormatYUV420Flexible) {
-            encFmt.setInteger(MediaFormat.KEY_STRIDE, width);
-            encFmt.setInteger(MediaFormat.KEY_SLICE_HEIGHT, height);
-        }
-        try {
-            encFmt.setInteger(MediaFormat.KEY_PRIORITY, 1);
-            encFmt.setInteger("operating-rate", Integer.MAX_VALUE);
-        } catch (Throwable ignored) {}
-        encoder.configure(encFmt, null, null,
-                MediaCodec.CONFIGURE_FLAG_ENCODE);
-
-        File out = new File(ctx.getCacheDir(),
-                "zen_fb_avc_" + System.currentTimeMillis() + ".mp4");
-        MediaMuxer muxer = new MediaMuxer(out.getAbsolutePath(),
-                MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
-        if (rotation != 0) {
-            try { muxer.setOrientationHint(rotation); }
-            catch (Throwable ignored) {}
-        }
-        decoder.start();
-        encoder.start();
-        MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
-        boolean inDone = false, decDone = false, encDone = false;
-        boolean muxStarted = false;
-        int outTrack = -1;
-        long frames = 0, lastPts = -1, firstPts = -1;
-        long lastProgress = System.currentTimeMillis();
-        long t0 = lastProgress;
-        try {
-            long deadlineMs = Math.max(60000L,
-                    (durUs / 1000L) * 16 / 10);
-            while (!encDone) {
-                if (System.currentTimeMillis() - t0 > deadlineMs) {
-                    throw new Exception("transcode deadline frames="
-                            + frames + " deadlineMs=" + deadlineMs);
-                }
-                if (System.currentTimeMillis() - lastProgress > 20000) {
-                    throw new Exception("transcode stalled frames="
-                            + frames);
-                }
-                // Feed decoder.
-                if (!inDone) {
-                    int idx = decoder.dequeueInputBuffer(0);
-                    if (idx >= 0) {
-                        ByteBuffer ib = decoder.getInputBuffer(idx);
-                        int sz = ex.readSampleData(ib, 0);
-                        if (sz < 0) {
-                            decoder.queueInputBuffer(idx, 0, 0, 0,
-                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM);
-                            inDone = true;
-                        } else {
-                            decoder.queueInputBuffer(idx, 0, sz,
-                                    ex.getSampleTime(), 0);
-                            ex.advance();
-                        }
-                        lastProgress = System.currentTimeMillis();
+        // 1.6bug15: body extracted verbatim to shared
+        // AvcTranscoder (IG reuse); FB log/progress/prefix and
+        // therefore behaviour are unchanged.
+        return AvcTranscoder.transcodeToAvc(ctx, in, "zen_fb_avc_",
+                new AvcTranscoder.Log() {
+                    public void log(String line) { Diag.log(line); }
+                },
+                new AvcTranscoder.Progress() {
+                    public void note(int pct, String label) {
+                        noteOverall(pct, label, -1);
                     }
-                }
-                // Drain one decoder frame -> encoder.
-                if (!decDone) {
-                    int oidx = decoder.dequeueOutputBuffer(info, 5000);
-                    if (oidx >= 0) {
-                        boolean eos = (info.flags
-                                & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
-                        if (info.size > 0) {
-                            Image img = decoder.getOutputImage(oidx);
-                            if (img == null) {
-                                throw new Exception(
-                                        "decoder gave no image mime="
-                                        + mime);
-                            }
-                            long pts = info.presentationTimeUs;
-                            if (pts < 0) pts = frames * 1000000L / fps;
-                            if (firstPts < 0) firstPts = pts;
-                            pts = Math.max(0, pts - firstPts);
-                            pts = Math.max(pts, lastPts + 1);
-                            lastPts = pts;
-                            int eidx = -1;
-                            while (eidx < 0) {
-                                eidx = encoder.dequeueInputBuffer(10000);
-                                if (eidx < 0) {
-                                    // Make room, then retry.
-                                    int[] st = drainEncoder(encoder,
-                                            muxer, outTrack, muxStarted);
-                                    outTrack = st[0];
-                                    muxStarted = st[1] == 1;
-                                    if (st[2] == 1) encDone = true;
-                                    if (System.currentTimeMillis()
-                                            - lastProgress > 20000) {
-                                        throw new Exception(
-                                                "transcode encoder stalled");
-                                    }
-                                }
-                            }
-                            int qsize = fillEncoderInput(encoder, eidx,
-                                    img, width, height, colorFormat);
-                            encoder.queueInputBuffer(eidx, 0, qsize,
-                                    pts, 0);
-                            frames++;
-                            lastProgress = System.currentTimeMillis();
-                            if (durUs > 0) {
-                                int pct = 72 + (int) Math.min(20,
-                                        20 * pts / durUs);
-                                noteOverall(pct, "Zen：转码视频", -1);
-                            }
-                        }
-                        decoder.releaseOutputBuffer(oidx, false);
-                        if (eos) {
-                            decDone = true;
-                            int eidx = -1;
-                            while (eidx < 0) {
-                                eidx = encoder.dequeueInputBuffer(10000);
-                                if (eidx < 0) {
-                                    int[] st = drainEncoder(encoder,
-                                            muxer, outTrack, muxStarted);
-                                    outTrack = st[0];
-                                    muxStarted = st[1] == 1;
-                                    if (st[2] == 1) encDone = true;
-                                    if (System.currentTimeMillis()
-                                            - lastProgress > 20000) {
-                                        throw new Exception(
-                                                "transcode eos stalled");
-                                    }
-                                }
-                            }
-                            encoder.queueInputBuffer(eidx, 0, 0,
-                                    Math.max(0, lastPts + 1),
-                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM);
-                        }
-                    }
-                }
-                // Drain encoder -> muxer.
-                int[] st = drainEncoder(encoder, muxer, outTrack,
-                        muxStarted);
-                if (st[0] != outTrack || st[3] == 1) {
-                    lastProgress = System.currentTimeMillis();
-                }
-                outTrack = st[0];
-                muxStarted = st[1] == 1;
-                if (st[2] == 1) encDone = true;
-            }
-        } finally {
-            try { decoder.stop(); } catch (Throwable ignored) {}
-            try { decoder.release(); } catch (Throwable ignored) {}
-            try { encoder.stop(); } catch (Throwable ignored) {}
-            try { encoder.release(); } catch (Throwable ignored) {}
-            ex.release();
-            if (muxStarted) {
-                try { muxer.stop(); } catch (Throwable ignored) {}
-            }
-            try { muxer.release(); } catch (Throwable ignored) {}
-        }
-        if (frames == 0 || out.length() < 10240
-                || !hasTrack(out, "video/")) {
-            out.delete();
-            throw new Exception("transcode produced no video frames="
-                    + frames);
-        }
-        Diag.log("transcode done frames=" + frames + " size="
-                + out.length() + " inMs="
-                + (System.currentTimeMillis() - t0));
-        noteOverall(93, "Zen：转码完成", -1);
-        return out;
-    }
-
-    // Returns {outTrack, muxStarted, encDone, wroteSample}.
-    private static int[] drainEncoder(MediaCodec encoder,
-            MediaMuxer muxer, int outTrack, boolean muxStarted) {
-        int wrote = 0;
-        boolean done = false;
-        MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
-        while (true) {
-            int oidx = encoder.dequeueOutputBuffer(info, 0);
-            if (oidx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                outTrack = muxer.addTrack(encoder.getOutputFormat());
-                muxer.start();
-                muxStarted = true;
-                continue;
-            }
-            if (oidx < 0) break;
-            if (info.size > 0 && muxStarted
-                    && (info.flags
-                    & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-                ByteBuffer ob = encoder.getOutputBuffer(oidx);
-                ob.position(info.offset);
-                ob.limit(info.offset + info.size);
-                muxer.writeSampleData(outTrack, ob, info);
-                wrote = 1;
-            }
-            encoder.releaseOutputBuffer(oidx, false);
-            if ((info.flags
-                    & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                done = true;
-                break;
-            }
-        }
-        return new int[]{outTrack, muxStarted ? 1 : 0,
-                done ? 1 : 0, wrote};
-    }
-
-    private static int fillEncoderInput(MediaCodec encoder, int idx,
-            Image img, int width, int height, int colorFormat) {
-        android.graphics.Rect crop = img.getCropRect();
-        int cw = Math.min(width, crop.width());
-        int ch = Math.min(height, crop.height());
-        if (colorFormat == MediaCodecInfo.CodecCapabilities
-                .COLOR_FormatYUV420Flexible) {
-            Image dst = encoder.getInputImage(idx);
-            if (dst == null) throw new IllegalStateException(
-                    "encoder gave no input image");
-            for (int p = 0; p < 3; p++) {
-                int scale = p == 0 ? 1 : 2;
-                copyPlane(img.getPlanes()[p], dst.getPlanes()[p],
-                        crop.left / scale, crop.top / scale,
-                        cw / scale, ch / scale);
-            }
-            return width * height * 3 / 2;
-        }
-        ByteBuffer buf = encoder.getInputBuffer(idx);
-        buf.clear();
-        Image.Plane[] planes = img.getPlanes();
-        // Y plane, tightly packed width x height.
-        for (int y = 0; y < height; y++) {
-            ByteBuffer src = planes[0].getBuffer();
-            int row = planes[0].getRowStride() * (crop.top + y)
-                    + planes[0].getPixelStride() * crop.left;
-            for (int x = 0; x < width; x++) {
-                buf.put(y < ch && x < cw
-                        ? src.get(row + x * planes[0].getPixelStride())
-                        : (byte) 16);
-            }
-        }
-        int uvW = width / 2, uvH = height / 2;
-        if (colorFormat == MediaCodecInfo.CodecCapabilities
-                .COLOR_FormatYUV420SemiPlanar) {
-            for (int y = 0; y < uvH; y++) {
-                for (int x = 0; x < uvW; x++) {
-                    buf.put(chromaAt(planes[1], crop, x, y, cw, ch));
-                    buf.put(chromaAt(planes[2], crop, x, y, cw, ch));
-                }
-            }
-        } else { // Planar I420
-            for (int p = 1; p <= 2; p++) {
-                for (int y = 0; y < uvH; y++) {
-                    for (int x = 0; x < uvW; x++) {
-                        buf.put(chromaAt(planes[p], crop, x, y, cw, ch));
-                    }
-                }
-            }
-        }
-        return width * height * 3 / 2;
-    }
-    private static byte chromaAt(Image.Plane plane,
-            android.graphics.Rect crop, int x, int y, int cw, int ch) {
-        if (x >= cw / 2 || y >= ch / 2) return (byte) 128;
-        ByteBuffer src = plane.getBuffer();
-        int pos = plane.getRowStride() * (crop.top / 2 + y)
-                + plane.getPixelStride() * (crop.left / 2 + x);
-        return pos < src.capacity() ? src.get(pos) : (byte) 128;
-    }
-    private static void copyPlane(Image.Plane src, Image.Plane dst,
-            int left, int top, int w, int h) {
-        ByteBuffer sb = src.getBuffer();
-        ByteBuffer db = dst.getBuffer();
-        for (int y = 0; y < h; y++) {
-            int sRow = src.getRowStride() * (top + y)
-                    + src.getPixelStride() * left;
-            int dRow = dst.getRowStride() * y;
-            for (int x = 0; x < w; x++) {
-                int sp = sRow + x * src.getPixelStride();
-                int dp = dRow + x * dst.getPixelStride();
-                if (sp < sb.capacity() && dp < db.capacity()) {
-                    db.put(dp, sb.get(sp));
-                }
-            }
-        }
+                });
     }
 
 private static void muxVideoWithAudio(File original, File enhancedAudio,

@@ -40,6 +40,7 @@ public final class XDiag {
             String msg = line == null ? "" : line;
             if (msg.length() > 2000) msg = msg.substring(0, 2000);
             i.putExtra("line", msg);
+            i.putExtra("target", "x");
             ctx.sendBroadcast(i);
         } catch (Throwable t) {
             XLog.log("DyVideo: diag broadcast failed: " + t);

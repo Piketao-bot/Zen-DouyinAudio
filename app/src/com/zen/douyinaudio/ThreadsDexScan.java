@@ -149,6 +149,21 @@ public final class ThreadsDexScan {
         // gates on exactly one candidate per target.
         public final List<MethodRef> saveToggleCandidates = new ArrayList<MethodRef>();
         public final List<MethodRef> saveOpCandidates = new ArrayList<MethodRef>();
+        // 459: Media class itself was obfuscated (X.ADo, an
+        // XDTMediaDict Pando wrapper); its name is discovered from
+        // the save/copy shapes below (the type at the Media slot).
+        public String mediaClassName;
+        public final List<MethodRef> copyLinkCandidates = new ArrayList<MethodRef>();
+        // IG copy-link funnel (1.6bug14, verified unique in IG
+        // 459.0.0.47.68, all in X.0R8h): static void share-link
+        // dispatch methods gated at runtime on the share-target
+        // enum constant COPY_LINK. Kind is in accessorName:
+        // "media" = 16 params, Function0 media supplier at 13
+        // (feed/clips overflow + share sheet); "reel14"/"reel15"
+        // = ReelItem at 6 (story/highlight). The sibling
+        // live-copy (12p) and profile-copy (14p, 6 Strings)
+        // shapes deliberately do NOT match: no Media object.
+        public final List<MethodRef> igCopyCandidates = new ArrayList<MethodRef>();
         public String mediaIdMethod;
         // v3.35 row-pipeline sampler (diagnostics only): the row
         // mapper the feed's mapToFeedRows pipeline calls once per
@@ -542,6 +557,15 @@ public final class ThreadsDexScan {
                 }
             }
             boolean mergedLambdaShape = hasIntField && objectFields >= 2;
+            // 459 IG: Media parser shape. The Media dict parser's
+            // unsafeParseFromJson references all four field markers;
+            // its sibling field-writer methods take
+            // (reader, MediaDict, int) -> void. The most frequent
+            // middle type is the obfuscated Media class (IG 459:
+            // parser X.08sd -> X.09am; Threads 459: X.A7o -> X.ADo).
+            int parserMarkers = 0;
+            java.util.Map<String, Integer> parserCand =
+                    new java.util.HashMap<String, Integer>();
             for (MethodRec m : cd.methods) {
                 if (m.methodIdx < 0 || m.methodIdx >= t.methodNames.length) continue;
                 r.methods++;
@@ -553,6 +577,24 @@ public final class ThreadsDexScan {
                 boolean isAbstract = (m.access & ACC_ABSTRACT) != 0;
                 String name = t.methodNames[m.methodIdx];
                 if (isAbstract || m.codeOff == 0) continue;
+                if ("unsafeParseFromJson".equals(name)) {
+                    if (videoVersionsIdx >= 0 && codeReferencesString(
+                            b, m.codeOff, videoVersionsIdx)) parserMarkers++;
+                    if (carouselIdx >= 0 && codeReferencesString(
+                            b, m.codeOff, carouselIdx)) parserMarkers++;
+                    if (dashIdx >= 0 && codeReferencesString(
+                            b, m.codeOff, dashIdx)) parserMarkers++;
+                    if (loggingTokenIdx >= 0 && codeReferencesString(
+                            b, m.codeOff, loggingTokenIdx)) parserMarkers++;
+                }
+                if ("V".equals(ret) && params.length == 3
+                        && params[0].startsWith("L")
+                        && params[1].startsWith("LX/")
+                        && "I".equals(params[2])) {
+                    Integer c = parserCand.get(params[1]);
+                    parserCand.put(params[1],
+                            Integer.valueOf(c == null ? 1 : c + 1));
+                }
                 // v3.35: validation data for the row-mapper
                 // candidates — per-class count of List-returning
                 // methods, and the static flag of each such method.
@@ -623,24 +665,88 @@ public final class ThreadsDexScan {
                     }
                 }
                 if (!isStatic && "V".equals(ret) && params.length == 8
-                        && MEDIA_DESC.equals(params[1]) && "Z".equals(params[7])
+                        && params[1].startsWith("L") && "Z".equals(params[7])
                         && "Ljava/lang/String;".equals(params[4])
                         && "Ljava/lang/String;".equals(params[5])
                         && "Ljava/lang/String;".equals(params[6])
                         && params[0].startsWith("L") && params[2].startsWith("L")
-                        && params[3].startsWith("L")) {
+                        && params[3].startsWith("L")
+                        && className.endsWith("SaveRepository")) {
                     r.saveToggleCandidates.add(new MethodRef(className, name,
                             params, ret, new ArrayList<Integer>(), null));
+                    if (r.mediaClassName == null) {
+                        r.mediaClassName = descriptorToClass(params[1]);
+                    }
                 }
                 if (!isStatic && OBJECT_TYPE.equals(ret) && params.length == 10
-                        && MEDIA_DESC.equals(params[3])
+                        && params[3].startsWith("L")
                         && "Ljava/lang/String;".equals(params[5])
                         && "Ljava/lang/String;".equals(params[6])
                         && "Ljava/lang/String;".equals(params[7])
                         && "Ljava/lang/String;".equals(params[8])
-                        && params[4].startsWith("L") && params[9].startsWith("L")) {
+                        && params[4].startsWith("L") && params[9].startsWith("L")
+                        && className.endsWith("SaveRepository")) {
                     r.saveOpCandidates.add(new MethodRef(className, name,
                             params, ret, new ArrayList<Integer>(), null));
+                    if (r.mediaClassName == null) {
+                        r.mediaClassName = descriptorToClass(params[3]);
+                    }
+                }
+                // Copy-link use case (459 shape, same as 457):
+                // instance Object, 15 params, Context at 0, Media
+                // at 2, Integer at 5, 5 Strings at 6-10, 3 booleans
+                // last. Class name unobfuscated.
+                if (!isStatic && OBJECT_TYPE.equals(ret) && params.length == 15
+                        && "Landroid/content/Context;".equals(params[0])
+                        && params[2].startsWith("L")
+                        && "Ljava/lang/Integer;".equals(params[5])
+                        && "Ljava/lang/String;".equals(params[6])
+                        && "Ljava/lang/String;".equals(params[10])
+                        && "Z".equals(params[12]) && "Z".equals(params[14])
+                        && className.endsWith("CopyToClipboardUseCase")) {
+                    r.copyLinkCandidates.add(new MethodRef(className, name,
+                            params, ret, new ArrayList<Integer>(), null));
+                    if (r.mediaClassName == null) {
+                        r.mediaClassName = descriptorToClass(params[2]);
+                    }
+                }
+                // IG copy-link funnel shapes (1.6bug14). Each
+                // shape matched exactly once in IG 459 (32 dex).
+                if (isStatic && "V".equals(ret)
+                        && "Landroid/app/Activity;".equals(params.length > 0 ? params[0] : "")
+                        && params.length >= 14
+                        && "Landroidx/loader/app/LoaderManager;".equals(params[2])
+                        && "Lcom/instagram/common/session/UserSession;".equals(params[4])) {
+                    String igKind = null;
+                    if (params.length == 16
+                            && "Ljava/lang/Long;".equals(params[9])
+                            && "Ljava/lang/Runnable;".equals(params[10])
+                            && "Ljava/lang/String;".equals(params[11])
+                            && "Ljava/lang/String;".equals(params[12])
+                            && "Lkotlin/jvm/functions/Function0;".equals(params[13])
+                            && "Z".equals(params[14]) && "Z".equals(params[15])) {
+                        igKind = "media";
+                    } else if (params.length == 14
+                            && "Lcom/instagram/model/reels/ReelItem;".equals(params[6])
+                            && "Ljava/lang/Runnable;".equals(params[9])
+                            && "Ljava/lang/String;".equals(params[10])
+                            && "Ljava/lang/String;".equals(params[11])
+                            && "Z".equals(params[12]) && "Z".equals(params[13])) {
+                        igKind = "reel14";
+                    } else if (params.length == 15
+                            && "Lcom/instagram/model/reels/ReelItem;".equals(params[6])
+                            && "Ljava/lang/Runnable;".equals(params[8])
+                            && "Ljava/lang/String;".equals(params[9])
+                            && "Ljava/lang/String;".equals(params[10])
+                            && "Ljava/lang/String;".equals(params[11])
+                            && "Ljava/lang/String;".equals(params[12])
+                            && "Z".equals(params[13]) && "Z".equals(params[14])) {
+                        igKind = "reel15";
+                    }
+                    if (igKind != null) {
+                        r.igCopyCandidates.add(new MethodRef(className, name,
+                                params, ret, new ArrayList<Integer>(), igKind));
+                    }
                 }
                 // Sponsored-check class (v3.36): the class whose
                 // method references the sponsored identifier string.
@@ -681,7 +787,8 @@ public final class ThreadsDexScan {
                 // Permalink A06: static (PermalinkAdsUseCase, List) ->
                 // void whose code references a "threads_permalink_" string.
                 if (r.permalinkA06 == null
-                        && PERMALINK_CLASS.equals(className)
+                        && (PERMALINK_CLASS.equals(className)
+                            || className.contains("PermalinkAds"))
                         && isStatic && "V".equals(ret) && params.length == 2
                         && params[0].equals(classDesc)
                         && LIST_TYPE.equals(params[1])
@@ -719,6 +826,20 @@ public final class ThreadsDexScan {
                                     params, ret, listArgs, hit));
                         }
                     }
+                }
+            }
+            if (parserMarkers >= 4 && r.mediaClassName == null) {
+                String best = null;
+                int bestCount = 0;
+                for (java.util.Map.Entry<String, Integer> e
+                        : parserCand.entrySet()) {
+                    if (e.getValue().intValue() > bestCount) {
+                        bestCount = e.getValue().intValue();
+                        best = e.getKey();
+                    }
+                }
+                if (best != null && bestCount >= 3) {
+                    r.mediaClassName = descriptorToClass(best);
                 }
             }
         }
@@ -846,11 +967,21 @@ public final class ThreadsDexScan {
         }
         String wrapperDesc = r.rowMapper.paramDescs[0];
         MethodRef extractor = null;
-        for (MethodRef c : r.rowMediaExtractorCandidates) {
+        java.util.List<MethodRef> extPool =
+                new ArrayList<MethodRef>(r.rowMediaExtractorCandidates);
+        // 459: Media return type is obfuscated, so the extractor
+        // lands in the wrap pool; pick it out by wrapper param and
+        // a non-String/List app return type.
+        extPool.addAll(r.rowSponsoredWrapCandidates);
+        for (MethodRef c : extPool) {
             if (isPlatformClass(c.className)) continue;
             if (c.paramDescs.length != 1
                     || !wrapperDesc.equals(c.paramDescs[0])) continue;
-            if (extractor != null) return;
+            if (!c.returnDesc.startsWith("L")
+                    || "Ljava/lang/String;".equals(c.returnDesc)
+                    || LIST_TYPE.equals(c.returnDesc)) continue;
+            if (extractor != null
+                    && !extractor.toString().equals(c.toString())) return;
             extractor = c;
         }
         if (extractor == null) return;
@@ -861,6 +992,7 @@ public final class ThreadsDexScan {
             // The wrap consumes the Media's Pando-tree interface, not
             // Media itself (that shape is the analytics helper).
             if (MEDIA_DESC.equals(w.paramDescs[0])) continue;
+            if (wrapperDesc.equals(w.paramDescs[0])) continue;
             for (MethodRef c : r.rowSponsoredCheckCandidates) {
                 if (isPlatformClass(c.className)) continue;
                 if (!w.returnDesc.equals(c.paramDescs[0])) continue;

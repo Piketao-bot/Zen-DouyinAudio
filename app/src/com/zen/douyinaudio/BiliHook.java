@@ -44,7 +44,8 @@ private static volatile long lastRawTime = 0;
 static void init(XC_LoadPackage.LoadPackageParam lpparam) {
 if (!lpparam.packageName.equals(lpparam.processName)) return;
 XposedBridge.log(TAG + "loaded 1.5");
-BiliDiag.send(currentContext(), "hook init 1.5");
+BiliDiag.send(currentContext(), "hook init ver=1.6");
+hookProgressPill();
 hookSystemClipboard(lpparam);
 }
 
@@ -118,7 +119,7 @@ String key = bvid != null ? "bv:" + bvid
 long dt = lastTrigger > 0 ? now - lastTrigger : -1;
 if (key.equals(lastKey) && dt >= 0 && dt < DEDUPE_MS) return;
 boolean audio = key.equals(lastKey) && dt >= 0 && dt < AUDIO_WINDOW_MS;
-BiliDiag.send(currentContext(), "hook ver 1.5 copy key=" + key
+BiliDiag.send(currentContext(), "hook ver 1.6 copy key=" + key
         + " page=" + page + " mode=" + (audio ? "audio" : "video")
         + " dt=" + dt);
 lastKey = key;
@@ -129,46 +130,34 @@ if (ctx == null) {
 XposedBridge.log(TAG + "no context for save");
 return;
 }
-Intent intent = new Intent();
-intent.setClassName("com.zen.douyinaudio",
-        "com.zen.douyinaudio.SaveService");
-intent.putExtra("url", b23 != null ? b23 : "");
-intent.putExtra("bvid", bvid);
-intent.putExtra("aid", aid);
-intent.putExtra("page", page);
-intent.putExtra("mode", audio ? "bili_audio" : "bili_video");
-intent.putExtra("hookDt", dt);
 String cookie = findCookie(ctx);
 BiliDiag.send(ctx, "cookie " + (cookie != null
         ? "found len=" + cookie.length() : "none"));
-if (cookie != null) intent.putExtra("cookie", cookie);
-try {
-if (android.os.Build.VERSION.SDK_INT >= 26)
-ctx.startForegroundService(intent);
-else
-ctx.startService(intent);
-} catch (Throwable t) {
-XposedBridge.log(TAG + "start service failed, in-process fallback: " + t);
-BiliDiag.send(ctx, "startService FAIL err=" + t
-        + " mode=" + (audio ? "bili_audio" : "bili_video") + " key=" + key);
+// 1.6bug59: save in the host process -- no foreground
+// service, no notification-bar entry, pill only (Zen).
+// Host is foreground while copying and not proxy-
+// whitelisted; BiliSave connectSmart keeps traffic off
+// the VPN exactly as it did from the module process.
 final Context app = ctx.getApplicationContext();
 final String fbvid = bvid, faid = aid, fb23 = b23;
 final int fpage = page;
 final boolean faudio = audio;
-final long fdt = dt;
 final String fcookie = cookie;
+final long fdt = dt;
 new Thread(new Runnable() {
 @Override public void run() {
 try {
-BiliSave.run(app, fbvid, faid, fb23, fpage,
-        faudio ? "bili_audio" : "bili_video", fdt, fcookie);
+String name = BiliSave.run(app, fbvid, faid, fb23, fpage,
+faudio ? "bili_audio" : "bili_video", fdt, fcookie);
+BiliDiag.send(app, "saved: " + name);
 } catch (Throwable ex) {
-Saver.toast(app, "保存失败：" + Saver.shortReason(ex));
+BiliDiag.send(app, "save FAILED: " + ex);
+BiliSave.progressDone(app, "Zen：保存失败："
++ Saver.shortReason(ex));
 }
 }
 }, "ZenBiliSave").start();
-}
-BiliDiag.send(ctx, "dispatch mode=" + (audio ? "bili_audio" : "bili_video")
+BiliDiag.send(ctx, "dispatch in-process ver=1.6 mode=" + (audio ? "bili_audio" : "bili_video")
         + " key=" + key + " dt=" + dt);
 } catch (Throwable t) {
 XposedBridge.log(TAG + "handleCopied failed: " + t);
@@ -271,6 +260,178 @@ if (m.find()) found[2] = m.group(1);
 if (found[0] != null && found[1] != null && found[2] != null) return;
 } catch (Throwable ignored) {}
 }
+}
+
+
+// ---- Progress pill (1.6bug59, same centred style as Douyin) ----
+// Save runs in this process; notes arrive by broadcast
+// (BiliSave.progress) and render top-center: % + remaining.
+private static volatile java.lang.ref.WeakReference<android.app.Activity> lastAct;
+private static android.widget.TextView progressView;
+private static android.widget.FrameLayout progressHost;
+private static int progressGen;
+private static volatile boolean progressReceiverOn = false;
+
+private static void hookProgressPill() {
+try {
+XposedHelpers.findAndHookMethod(android.app.Activity.class,
+"onResume", new XC_MethodHook() {
+@Override protected void afterHookedMethod(MethodHookParam param) {
+android.app.Activity act =
+(android.app.Activity) param.thisObject;
+lastAct = new java.lang.ref.WeakReference<android.app.Activity>(act);
+registerProgressReceiver(act.getApplicationContext());
+}
+});
+} catch (Throwable t) {
+XposedBridge.log(TAG + "progress pill hook failed: " + t);
+}
+}
+
+private static void registerProgressReceiver(Context app) {
+if (progressReceiverOn || app == null) return;
+synchronized (BiliHook.class) {
+if (progressReceiverOn) return;
+try {
+android.content.BroadcastReceiver r =
+new android.content.BroadcastReceiver() {
+@Override public void onReceive(Context c, Intent i) {
+if (i == null) return;
+String text = i.getStringExtra("text");
+if (text == null) return;
+progressNote(text, i.getBooleanExtra("done", false));
+}
+};
+app.registerReceiver(r, new android.content.IntentFilter(
+BiliSave.PROGRESS_ACTION));
+progressReceiverOn = true;
+BiliDiag.send(app, "progress pill receiver registered ver=1.6");
+} catch (Throwable t) {
+XposedBridge.log(TAG + "progress receiver failed: " + t);
+}
+}
+}
+
+private static void progressNote(final String text, final boolean done) {
+new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {
+@Override public void run() {
+try {
+progressGen++;
+android.app.Activity act =
+lastAct == null ? null : lastAct.get();
+if (act == null || act.getWindow() == null) return;
+android.view.View host = act.getWindow().getDecorView();
+if (!(host instanceof android.view.ViewGroup)) return;
+Context octx = host.getContext();
+float density = octx.getResources()
+.getDisplayMetrics().density;
+if (progressView == null) {
+progressView = new android.widget.TextView(octx);
+progressView.setTextColor(0xFFFFFFFF);
+progressView.setTextSize(13);
+progressView.setSingleLine(false); progressView.setMaxLines(2); // 1.6bug60 wrap, no truncation
+progressView.setGravity(android.view.Gravity.CENTER);
+progressView.setEllipsize(
+android.text.TextUtils.TruncateAt.END);
+progressView.setPadding(Math.round(14 * density),
+Math.round(8 * density),
+Math.round(14 * density),
+Math.round(8 * density));
+android.graphics.drawable.GradientDrawable bg =
+new android.graphics.drawable.GradientDrawable();
+bg.setColor(0xCC222222);
+bg.setCornerRadius(16 * density);
+progressView.setBackground(bg);
+progressView.setElevation(12 * density);
+}
+if (progressHost == null) {
+progressHost = new android.widget.FrameLayout(octx);
+progressHost.setPadding(0, 0, 0, 0);
+}
+if (progressView.getParent() != progressHost) {
+if (progressView.getParent() != null)
+((android.view.ViewGroup) progressView.getParent())
+.removeView(progressView);
+android.widget.FrameLayout.LayoutParams plp =
+new android.widget.FrameLayout.LayoutParams(
+android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
+plp.gravity = android.view.Gravity.TOP
+| android.view.Gravity.CENTER_HORIZONTAL;
+progressHost.addView(progressView, plp);
+}
+if (progressHost.getParent() != host) {
+if (progressHost.getParent() != null)
+((android.view.ViewGroup) progressHost.getParent())
+.removeView(progressHost);
+android.widget.FrameLayout.LayoutParams hlp =
+new android.widget.FrameLayout.LayoutParams(
+android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
+hlp.gravity = android.view.Gravity.TOP
+| android.view.Gravity.CENTER_HORIZONTAL;
+hlp.topMargin = Math.round(112 * density) /*1.6bug60 below search/top bar*/;
+hlp.leftMargin = 0;
+hlp.rightMargin = 0;
+((android.view.ViewGroup) host).addView(progressHost, hlp);
+}
+progressView.setTranslationX(0f);
+progressView.setTranslationY(0f);
+int hostW = host.getWidth();
+if (hostW > 0)
+progressView.setMaxWidth((int) (hostW * 0.86f));
+progressView.setText(text);
+progressView.setVisibility(android.view.View.VISIBLE);
+progressHost.setVisibility(android.view.View.VISIBLE);
+progressHost.bringToFront();
+progressHost.requestLayout();
+progressView.invalidate();
+final android.view.View fhost = host;
+progressView.post(new Runnable() {
+@Override public void run() {
+try {
+if (progressView == null || progressHost == null) return;
+int hw = fhost.getWidth();
+int pw = progressView.getWidth();
+if (hw <= 0 || pw <= 0) return;
+int[] loc = new int[2];
+progressView.getLocationOnScreen(loc);
+int[] hloc = new int[2];
+fhost.getLocationOnScreen(hloc);
+float dx = (hloc[0] + hw / 2f) - (loc[0] + pw / 2f);
+if (Math.abs(dx) > 1f)
+progressView.setTranslationX(
+progressView.getTranslationX() + dx);
+} catch (Throwable ignored) {
+}
+}
+});
+final int gen = progressGen;
+new android.os.Handler(android.os.Looper.getMainLooper())
+.postDelayed(new Runnable() {
+@Override public void run() {
+if (gen != progressGen) return;
+removePill();
+}
+}, done ? 2500 : 30000);
+} catch (Throwable t) {
+XposedBridge.log(TAG + "progress pill err " + t);
+}
+}
+});
+}
+
+private static void removePill() {
+try {
+if (progressHost != null && progressHost.getParent() != null)
+((android.view.ViewGroup) progressHost.getParent())
+.removeView(progressHost);
+else if (progressView != null && progressView.getParent() != null)
+((android.view.ViewGroup) progressView.getParent())
+.removeView(progressView);
+} catch (Throwable ignored) {}
+progressView = null;
+progressHost = null;
 }
 
 private static Context currentContext() {

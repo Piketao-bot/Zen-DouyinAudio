@@ -82,6 +82,18 @@ public final class BiliDiag {
     }
 
     public static void writeFromModule(Context ctx, String line) {
+        // 1.6bug59: saves now run in the host app process (no
+        // foreground service / notification). Diag lines from
+        // there must go through the module receiver, which owns
+        // the Download diag file; direct MediaStore append from
+        // the host would fail on owner mismatch.
+        try {
+            if (ctx != null && !"com.zen.douyinaudio".equals(ctx.getPackageName())) {
+                send(ctx, line);
+                return;
+            }
+        } catch (Throwable ignored) {
+        }
         String stamped = new SimpleDateFormat("MM-dd HH:mm:ss", Locale.US)
                 .format(new Date()) + " " + (line == null ? "" : line) + "\n";
         synchronized (WRITE_LOCK) {

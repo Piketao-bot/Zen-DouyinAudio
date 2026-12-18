@@ -42,6 +42,46 @@ import java.util.zip.GZIPInputStream;
 final class KuaishouSave {
     private static final String TAG = "ZenKS: ";
 
+    // 1.6bug55: progress pill (Zen request, same style as X bug44).
+    // Save runs in the module process, the pill lives in Kuaishou's
+    // process on the current activity decor (top-center, % + remaining
+    // seconds), so progress notes go over a package-targeted broadcast
+    // to KuaishouHook's dynamic receiver. Throttled like X: dedupe +
+    // %-notes at most every 250ms.
+    static final String PROGRESS_ACTION = "com.zen.douyinaudio.KS_PROGRESS";
+    private static volatile String lastProgressText;
+    private static volatile long lastProgressAt;
+    private static volatile String dlLabel = "下载";
+
+    static void progress(Context ctx, String text) { progress(ctx, text, false); }
+
+    static void progressDone(Context ctx, String text) { progress(ctx, text, true); }
+
+    private static void progress(Context ctx, String text, boolean done) {
+        try {
+            long nowMs = System.currentTimeMillis();
+            if (!done) {
+                if (text.equals(lastProgressText)) return;
+                if (text.contains("%") && nowMs - lastProgressAt < 250) return;
+            }
+            lastProgressText = done ? null : text;
+            lastProgressAt = nowMs;
+            android.content.Intent i = new android.content.Intent(PROGRESS_ACTION);
+            i.setPackage("com.kuaishou.nebula");
+            i.putExtra("text", text);
+            i.putExtra("done", done);
+            ctx.getApplicationContext().sendBroadcast(i);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static String etaText(double sec) {
+        if (Double.isNaN(sec) || Double.isInfinite(sec) || sec > 3600) return "";
+        long v = Math.max(1, Math.min(600, Math.round(sec)));
+        if (v >= 90) return " \u00b7 \u8fd8\u5269\u7ea6" + (v / 60) + "\u5206" + (v % 60) + "\u79d2";
+        return " \u00b7 \u8fd8\u5269\u7ea6" + v + "\u79d2";
+    }
+
     // ---- Mode decision, authoritative (1.5bug53) ------------------------
     // The hook decides video/audio from the photoId it resolved, but the
     // 21:21 diag proved that decision can be wrong on the phone: both
@@ -172,9 +212,52 @@ final class KuaishouSave {
         return mode;
     }
 
+
+    // 1.6bug53: Kuaishou saved video was silent under MX Player
+    // hardware decode, audible under HW+. Measured on Zen's bug52
+    // save (720x1280, AAC LC 44100 stereo): the ADTS-remux path
+    // wrote esds max/avg bitrate 64000 while the actual encoded
+    // stream is 192000 — verified IG/FB/X saves carry 192000 in
+    // esds. Switch Kuaishou to the X-verified encoder->MediaMuxer
+    // directMux path (correct esds from encoder format) with
+    // mono->stereo expansion, ADTS as retry. bug52 ceiling 0.58
+    // retained on both paths.
+    private static boolean enhanceWithRetry(final Context ctx, File src,
+            File loud, double[] gainOut) {
+        // 1.6bug55: enhance-stage % + remaining seconds on the pill.
+        Saver.EnhanceProgress ep = new Saver.EnhanceProgress() {
+            @Override public void onProgress(int pct, long etaSec) {
+                progress(ctx, "Zen：处理音频 " + pct + "%"
+                        + (etaSec >= 0 ? etaText(etaSec) : ""));
+            }
+        };
+        try {
+            if (Saver.enhanceAudio(ctx, src, loud, gainOut, true,
+                    true, true, ep, 0.58)
+                    && Saver.hasAudioTrack(loud)) return true;
+        } catch (Throwable t) {
+            KuaishouDiag.writeFromModule(ctx,
+                    "enhance directMux failed: " + t
+                    + " " + Saver.lastEnhanceDiag);
+        }
+        try {
+            if (loud.exists()) loud.delete();
+            boolean ok = Saver.enhanceAudio(ctx, src, loud, gainOut, true,
+                    false, true, ep, 0.58);
+            KuaishouDiag.writeFromModule(ctx,
+                    "enhance adts retry ok=" + ok
+                    + " " + Saver.lastEnhanceDiag);
+            return ok && Saver.hasAudioTrack(loud);
+        } catch (Throwable t) {
+            KuaishouDiag.writeFromModule(ctx,
+                    "enhance adts retry failed: " + t);
+            return false;
+        }
+    }
+
     static String runVideo(Context ctx, String photoId, String videoUrl, String shareUrl)
             throws Exception {
-        Saver.toast(ctx, "正在保存视频…");
+        progress(ctx, "Zen：解析视频中…");
         long t0 = System.currentTimeMillis();
         // 1.5bug61: drop downloaded files from older saves (older than
         // an hour) so the cache dir does not grow; the current save's
@@ -191,6 +274,8 @@ final class KuaishouSave {
         if (videoUrl == null || videoUrl.length() == 0)
             throw new Exception("没抓到视频地址");
         File tmp = new File(ctx.getCacheDir(), "ks_" + safeId(photoId) + ".mp4");
+        dlLabel = "下载视频";
+        progress(ctx, "Zen：下载视频 0%");
         download(ctx, videoUrl, tmp);
         long tDlMs = System.currentTimeMillis() - t0;
         if (tmp.length() < 1024 || !(Saver.hasVideoTrack(tmp) || hasFtyp(tmp))) {
@@ -205,10 +290,11 @@ final class KuaishouSave {
         try {
             File loudAudio = new File(ctx.getCacheDir(), "ks_" + safeId(photoId) + "_loud.m4a");
             long tEnh0 = System.currentTimeMillis();
-            boolean enhanced = Saver.enhanceAudio(ctx, tmp, loudAudio, gainOut, true);
+            boolean enhanced = enhanceWithRetry(ctx, tmp, loudAudio, gainOut);
             tEnhMs = System.currentTimeMillis() - tEnh0;
             if (enhanced) {
                 File muxed = new File(ctx.getCacheDir(), "ks_" + safeId(photoId) + "_mux.mp4");
+                progress(ctx, "Zen：合成视频中…");
                 long tMux0 = System.currentTimeMillis();
                 Saver.muxVideoWithAudio(tmp, loudAudio, muxed);
                 tMuxMs = System.currentTimeMillis() - tMux0;
@@ -238,7 +324,8 @@ final class KuaishouSave {
                             + " muxVideoSamples=" + muxVideoSamples
                             + " muxPts=" + Saver.lastMuxPtsMode
                             + " audioTrack=true gain=" + gainOut[0]
-                            + " " + Saver.lastLoudnessDiag);
+                            + " " + Saver.lastLoudnessDiag
+                            + " " + Saver.lastEnhanceDiag);
                 } else {
                     // Never ship a silent/empty muxed file: keep the
                     // original download (audible, unenhanced) instead.
@@ -271,16 +358,16 @@ final class KuaishouSave {
         // photoId, within 2 min) reuses this exact file instead of
         // downloading again — no re-download, and the audio is
         // guaranteed to come from the same video (no 串台）.
-        Saver.toast(ctx, loudnessApplied
-                ? "视频已保存到 Movies/Kuaishou（音量已增强）"
-                : "视频已保存到 Movies/Kuaishou");
+        progressDone(ctx, loudnessApplied
+                ? "✓ 视频已保存 · 已增强\nMovies/Kuaishou"
+                : "✓ 视频已保存\nMovies/Kuaishou");
         XLog.log(TAG + "saved Movies/Kuaishou/" + name);
         return name;
     }
 
     static String runAudio(Context ctx, String photoId, String videoUrl, String audioUrl,
             String shareUrl) throws Exception {
-        Saver.toast(ctx, "正在保存音频…");
+        progress(ctx, "Zen：解析音频中…");
         double[] gainOut = new double[]{-1};
         File loud = new File(ctx.getCacheDir(), "ks_" + safeId(photoId) + "_audio.m4a");
         boolean ok = false;
@@ -288,10 +375,12 @@ final class KuaishouSave {
             // soundTrack original-sound .m4a straight from the feed data.
             File src = new File(ctx.getCacheDir(), "ks_" + safeId(photoId) + "_src.m4a");
             try {
+                dlLabel = "下载音频";
+                progress(ctx, "Zen：下载音频 0%");
                 download(ctx, audioUrl, src);
                 if (src.length() > 1024) {
                     try {
-                        ok = Saver.enhanceAudio(ctx, src, loud, gainOut, true);
+                        ok = enhanceWithRetry(ctx, src, loud, gainOut);
                     } catch (Throwable t) {
                         ok = false;
                     }
@@ -333,11 +422,13 @@ final class KuaishouSave {
                     KuaishouDiag.writeFromModule(ctx, "audio id=" + photoId
                             + " reuseVideoFile bytes=" + reused.length());
                 } else {
+                    dlLabel = "下载音频";
+                    progress(ctx, "Zen：下载音频 0%");
                     download(ctx, videoUrl, tmp);
                 }
                 if (tmp.length() < 1024) throw new Exception("下载内容无效");
                 try {
-                    ok = Saver.enhanceAudio(ctx, tmp, loud, gainOut, true);
+                    ok = enhanceWithRetry(ctx, tmp, loud, gainOut);
                 } catch (Throwable t) {
                     ok = false;
                 }
@@ -359,11 +450,12 @@ final class KuaishouSave {
         }
         KuaishouDiag.writeFromModule(ctx, "audio id=" + photoId
                 + " gain=" + gainOut[0] + " ok=" + ok + " bytes=" + loud.length()
-                + " " + Saver.lastLoudnessDiag);
+                + " " + Saver.lastLoudnessDiag
+                + " " + Saver.lastEnhanceDiag);
         String name = "KS_" + safeId(photoId) + "_" + System.currentTimeMillis() + ".m4a";
         publishAudio(ctx, loud, name);
         loud.delete();
-        Saver.toast(ctx, "音频已保存到 Music/Kuaishou（音量已增强）");
+        progressDone(ctx, "✓ 音频已保存 · 已增强\nMusic/Kuaishou");
         XLog.log(TAG + "saved Music/Kuaishou/" + name);
         return name;
     }
@@ -521,11 +613,35 @@ final class KuaishouSave {
                     continue;
                 }
                 if (code < 200 || code >= 300) throw new Exception("下载 HTTP " + code);
+                long expected = c.getContentLengthLong();
                 InputStream in = c.getInputStream();
                 FileOutputStream fos = new FileOutputStream(out);
                 byte[] buf = new byte[65536];
                 int n;
-                while ((n = in.read(buf)) > 0) fos.write(buf, 0, n);
+                long total = 0;
+                long dlT0 = System.currentTimeMillis();
+                double speedEma = -1, etaEma = -1;
+                while ((n = in.read(buf)) > 0) {
+                    fos.write(buf, 0, n);
+                    total += n;
+                    // 1.6bug55: real % + remaining seconds (EMA,
+                    // gated like X so no absurd ETA at the start).
+                    if (expected > 0) {
+                        int pct = (int) Math.min(100, total * 100 / expected);
+                        long elapsed = System.currentTimeMillis() - dlT0;
+                        double speed = elapsed > 0 ? total * 1000.0 / elapsed : 0;
+                        speedEma = speedEma < 0 ? speed : speedEma * 0.7 + speed * 0.3;
+                        double etaRaw = speedEma > 1 ? (expected - total) / speedEma : -1;
+                        if (etaRaw >= 0)
+                            etaEma = etaEma < 0 ? etaRaw : etaEma * 0.7 + etaRaw * 0.3;
+                        String eta = (total >= 65536 && elapsed >= 1000 && pct >= 1)
+                                ? etaText(etaEma) : "";
+                        progress(ctx, "Zen：" + dlLabel + " " + pct + "%" + eta);
+                    } else {
+                        progress(ctx, "Zen：" + dlLabel + "中 "
+                                + String.format("%.1f", total / 1048576.0) + "MB");
+                    }
+                }
                 fos.close();
                 in.close();
                 return;

@@ -25,15 +25,19 @@ final class Loudness {
         String kind = "mixed";
         double rms, peak, crest, silence, zcr, voiceRatio, centroid;
         double target = 0.34, gain = 1.30;
+        // 1.6bug52: per-plan limiter ceiling. Default 0.89 for
+        // every app (verified levels unchanged); Kuaishou voice /
+        // high-crest saves lower it (see Saver.enhanceAudio).
+        double ceiling = 0.89;
         boolean skip = false;
 
         String diag() {
             return String.format(Locale.US,
                     "loudness class=%s rms=%.4f peak=%.3f crest=%.2f"
                     + " silence=%.3f zcr=%.4f voiceBand=%.3f centroid=%.0f"
-                    + " target=%.2f gain=%.2f skip=%s",
+                    + " target=%.2f gain=%.2f ceiling=%.2f skip=%s",
                     kind, rms, peak, crest, silence, zcr, voiceRatio,
-                    centroid, target, gain, skip);
+                    centroid, target, gain, ceiling, skip);
         }
 
         double process(double x) {
@@ -58,12 +62,20 @@ final class Loudness {
             // out peaking at 0.75, so the loud passages sounded no
             // louder despite a real +4.5 dB RMS lift. 0.89 restores
             // the documented ceiling; still no hard clipping.)
-            if (a > 0.65) {
-                v = Math.signum(v)
-                        * (0.65 + 0.24 * Math.tanh((a - 0.65) / 0.24));
+            // 1.6bug52: tanh curve scales with the ceiling so a
+            // lowered ceiling soft-limits instead of hard-clipping
+            // at the new cap. At the default 0.89 this is exactly
+            // the old 0.65/0.24 curve.
+            double limStart = ceiling == 0.89 ? 0.65
+                    : ceiling * 0.65 / 0.89;
+            double limWidth = ceiling == 0.89 ? 0.24
+                    : ceiling - limStart;
+            if (a > limStart) {
+                v = Math.signum(v) * (limStart + limWidth
+                        * Math.tanh((a - limStart) / limWidth));
             }
-            if (v > 0.89) v = 0.89;
-            if (v < -0.89) v = -0.89;
+            if (v > ceiling) v = ceiling;
+            if (v < -ceiling) v = -ceiling;
             return v;
         }
     }
@@ -236,12 +248,14 @@ final class Loudness {
             int s = (buf[i] & 0xff) | (buf[i + 1] << 8);
             double v = plan.process(s / 32768.0);
             int o = (int) Math.round(v * 32767);
-            // Quantized hard ceiling: floor(0.89 * 32767) = 29162,
-            // so every PCM sample handed to AAC is <= 0.89.
+            // Quantized hard ceiling: floor(ceiling * 32767); at
+            // the default 0.89 that is 29162, so every PCM sample
+            // handed to AAC is <= ceiling.
             // (1.5bug53: was 24575 = 0.75, contradicting this
             // comment; aligned to the documented 0.89.)
-            if (o > 29162) o = 29162;
-            if (o < -29162) o = -29162;
+            int cap = (int) (plan.ceiling * 32767);
+            if (o > cap) o = cap;
+            if (o < -cap) o = -cap;
             buf[i] = (byte) (o & 0xff);
             buf[i + 1] = (byte) ((o >> 8) & 0xff);
         }

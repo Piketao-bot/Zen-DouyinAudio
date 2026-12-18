@@ -1726,8 +1726,8 @@ public final class FacebookHook {
                         job.frame, job.frameW, job.frameH,
                         job.boundUrl, job.frame2,
                         job.codecW, job.codecH, job.video);
-                    progressNote("Zen：" + (job.video ? "视频" : "音频")
-                            + "已保存 ✓");
+                    progressNote("✓ " + (job.video ? "视频" : "音频")
+                            + "已保存");
                     toast(job.video
                             ? "Zen：视频已保存到 Movies/Facebook"
                             : "Zen：音频已保存到 Music/Facebook");
@@ -1791,7 +1791,7 @@ public final class FacebookHook {
                         progressView = new TextView(octx);
                         progressView.setTextColor(Color.WHITE);
                         progressView.setTextSize(13);
-                        progressView.setSingleLine(true);
+                        progressView.setSingleLine(false); progressView.setMaxLines(2); progressView.setGravity(Gravity.CENTER); progressView.setEllipsize(android.text.TextUtils.TruncateAt.END); // 1.6bug60
                         progressView.setPadding(dp(octx, 14), dp(octx, 8),
                                 dp(octx, 14), dp(octx, 8));
                         android.graphics.drawable.GradientDrawable bg =
@@ -1821,6 +1821,7 @@ public final class FacebookHook {
                                     ViewGroup.LayoutParams.WRAP_CONTENT));
                         }
                     }
+                    if (host.getWidth() > 0) progressView.setMaxWidth((int) (host.getWidth() * 0.86f)); // 1.6bug60
                     progressView.setText(text);
                     progressView.setVisibility(View.VISIBLE);
                     progressView.bringToFront();

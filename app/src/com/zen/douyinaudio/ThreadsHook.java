@@ -498,10 +498,9 @@ public final class ThreadsHook {
             Method wrap = resolveStaticMethod(r.rowSponsoredWrap);
             Method check = resolveStaticMethod(r.rowSponsoredCheck);
             Class<?> wrapperClass = resolveType(r.rowMapper.paramDescs[0]);
-            Class<?> mediaClass = Class.forName(
-                    "com.instagram.feed.media.Media", false, appLoader);
+            // 459: Media class is obfuscated; extractor return type IS it.
+            Class<?> mediaClass = extractor.getReturnType();
             if (extractor.getParameterTypes()[0] != wrapperClass
-                    || extractor.getReturnType() != mediaClass
                     || !wrap.getParameterTypes()[0]
                             .isAssignableFrom(mediaClass)
                     || check.getParameterTypes()[0] != wrap.getReturnType()

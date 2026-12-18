@@ -42,7 +42,7 @@ public final class ThreadsAdCheck {
     // exact set is best-effort (fail-open): a missing field simply does
     // not match.
     private static final String[] TREE_BOOL_FIELDS = {
-            "is_sponsored", "isSponsored"
+            "is_sponsored", "isSponsored", "is_ad"
     };
     private static final String[] TREE_TAG_FIELDS = {
             "sponsor_tag", "sponsor_tags"

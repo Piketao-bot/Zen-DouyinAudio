@@ -217,7 +217,7 @@ public final class XhsHook {
             if (progressView == null) {
                 progressView = new TextView(a);
                 progressView.setTextColor(Color.WHITE);
-                progressView.setTextSize(13);
+                progressView.setTextSize(13); progressView.setSingleLine(false); progressView.setMaxLines(2); progressView.setGravity(Gravity.CENTER); progressView.setEllipsize(android.text.TextUtils.TruncateAt.END); // 1.6bug60
                 progressView.setPadding(dp(a, 14), dp(a, 8), dp(a, 14), dp(a, 8));
                 android.graphics.drawable.GradientDrawable bg =
                         new android.graphics.drawable.GradientDrawable();
@@ -233,6 +233,7 @@ public final class XhsHook {
             lp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
             lp.bottomMargin = dp(a, 96);
             ((ViewGroup) host).addView(progressView, lp);
+            if (host.getWidth() > 0) progressView.setMaxWidth((int) (host.getWidth() * 0.86f)); // 1.6bug60
             progressView.setText(text);
             progressShown = true;
         } catch (Throwable ignored) {
@@ -314,6 +315,7 @@ public final class XhsHook {
     private static volatile String pickFailReason = "none";
     private static final java.util.concurrent.atomic.AtomicBoolean SAVING =
             new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static volatile boolean lastSaveEnhanced = false; // 1.6bug63
 
     private static List<String> pickCandidatesBlocking(boolean audioOnly) {
         long deadline = System.currentTimeMillis() + 3500;
@@ -1080,7 +1082,7 @@ public final class XhsHook {
                         attempt++;
                         try {
                             if (attempt > 1) updateProgress("Zen：换一个流重试（第" + attempt + "个）…");
-                            log("save try audio=true note=" + noteId + " src=" + src);
+                            log("save try audio=true ver=1.6 note=" + noteId + " src=" + src);
                             File f = new File(a.getCacheDir(), "zen_xhs_" + noteId + "_p" + attempt + ".mp4");
                             download(src, f, "Zen：下载音频");
                             if (!isMp4(f)) {
@@ -1094,17 +1096,45 @@ public final class XhsHook {
                             }
                             updateProgress("Zen：正在处理音频…");
                             File m4a = new File(a.getCacheDir(), "zen_xhs_" + noteId + ".m4a");
+                            // 1.6bug63: old XHS-only encoder->muxer
+                            // wrote codec-config + EOS pts0 and died
+                            // "Failed to stop the muxer" 3/4 saves,
+                            // silently falling back to original.
+                            // Use Douyin-verified directMux+verifyRms
+                            // (+ADTS retry); applied proof in diag.
+                            double[] gainOut = new double[]{-1};
                             boolean enhanced = false;
                             try {
-                                enhanced = enhanceAudioXhs(f, m4a, a.getCacheDir());
+                                enhanced = Saver.enhanceVerified(a, f, m4a,
+                                        gainOut, true,
+                                        new Saver.EnhanceProgress() {
+                                            public void onProgress(int pct, long etaSec) {
+                                                updateProgress("Zen\uff1a\u5904\u7406\u97f3\u9891 " + pct + "%"
+                                                        + (etaSec >= 0 ? " \u00b7 \u8fd8\u5269\u7ea6" + Math.max(1, etaSec) + "\u79d2" : ""));
+                                            }
+                                        },
+                                        new Saver.DiagSink() {
+                                            public void log(String line) { XhsHook.log(line); }
+                                        });
                             } catch (Throwable t) {
                                 log("enhance failed, falling back to remux: " + t);
                             }
+                            log("xhs audio applied=" + enhanced
+                                    + " gain=" + gainOut[0]
+                                    + " " + Saver.lastLoudnessDiag
+                                    + " " + Saver.lastEnhanceDiag);
                             if (!enhanced) extractAudio(f, m4a);
                             String suffix = "_" + new java.text.SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new java.util.Date());
-                            saveToGallery(a, m4a, "audio/mp4",
+                            String savedName = Saver.publishMediaVerified(a, m4a,
+                                    MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                                    "XHS_" + noteId + suffix, ".m4a", "audio/mp4",
                                     Environment.DIRECTORY_MUSIC + "/Xiaohongshu",
-                                    "XHS_" + noteId + suffix + ".m4a");
+                                    "audio", new Saver.DiagSink() {
+                                        public void log(String line) { XhsHook.log(line); }
+                                    });
+                            log("xhs published name=" + savedName
+                                    + " applied=" + enhanced);
+                            lastSaveEnhanced = enhanced;
                             saved = true;
                             break;
                         } catch (Throwable t) {
@@ -1122,7 +1152,7 @@ public final class XhsHook {
                         throw lastErr != null ? lastErr : new Exception("save failed");
                     }
                     log("save done audio=true note=" + noteId);
-                    toast("Zen：音频已保存到 音乐/Xiaohongshu");
+                    toast(lastSaveEnhanced ? "Zen：音频已保存 · 已增强到 音乐/Xiaohongshu" : "Zen：音频已保存到 音乐/Xiaohongshu");
                 } catch (Throwable t) {
                     log("save failed: " + t);
                     toast("Zen：保存失败（" + t.getClass().getSimpleName() + "），把Download里的ZenXhsDiag.txt发我");
@@ -1249,245 +1279,7 @@ public final class XhsHook {
         ex.release();
     }
 
-    // Same loudness recipe Zen approved on the Douyin side: decode to PCM,
-    // measure RMS, lift toward RMS 0.30 (gain capped at 10x) with a tanh
-    // soft limiter above 0.90, re-encode AAC-LC 192k (stereo) / 128k (mono).
-    // Returns false when no lift is needed; caller falls back to remux.
-    private static boolean enhanceAudioXhs(File video, File out, File cacheDir) throws Exception {
-        updateProgress("Zen：正在处理音频…");
-        MediaExtractor ex = new MediaExtractor();
-        ex.setDataSource(video.getAbsolutePath());
-        int track = -1;
-        MediaFormat srcFmt = null;
-        for (int i = 0; i < ex.getTrackCount(); i++) {
-            MediaFormat f = ex.getTrackFormat(i);
-            String mime = f.getString(MediaFormat.KEY_MIME);
-            if (mime != null && mime.startsWith("audio/")) {
-                track = i;
-                srcFmt = f;
-                break;
-            }
-        }
-        if (track < 0) {
-            ex.release();
-            return false;
-        }
-        ex.selectTrack(track);
-        String mime = srcFmt.getString(MediaFormat.KEY_MIME);
-        MediaCodec decoder = MediaCodec.createDecoderByType(mime);
-        decoder.configure(srcFmt, null, null, 0);
-        decoder.start();
+    // 1.6bug63: enhanceAudioXhs/saveToGallery removed; verified
+    // Saver.enhanceVerified/publishMediaVerified used instead.
 
-        int sampleRate = srcFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)
-                ? srcFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) : 44100;
-        int channels = srcFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)
-                ? srcFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) : 2;
-
-        File pcmFile = new File(cacheDir, "xhs_pcm_" + System.currentTimeMillis() + ".pcm");
-        ByteArrayOutputStream pcmMem = new ByteArrayOutputStream();
-        FileOutputStream pcmOut = null; // non-null once PCM spills to disk
-        Loudness.Analyzer analyzer = new Loudness.Analyzer();
-        long totalSamples = 0;
-        MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
-        boolean inDone = false, outDone = false;
-        byte[] chunk = new byte[262144];
-        while (!outDone) {
-            if (!inDone) {
-                int idx = decoder.dequeueInputBuffer(10000);
-                if (idx >= 0) {
-                    ByteBuffer ib = decoder.getInputBuffer(idx);
-                    int sz = ex.readSampleData(ib, 0);
-                    if (sz < 0) {
-                        decoder.queueInputBuffer(idx, 0, 0, 0,
-                                MediaCodec.BUFFER_FLAG_END_OF_STREAM);
-                        inDone = true;
-                    } else {
-                        decoder.queueInputBuffer(idx, 0, sz, ex.getSampleTime(), 0);
-                        ex.advance();
-                    }
-                }
-            }
-            int oidx = decoder.dequeueOutputBuffer(info, 10000);
-            if (oidx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                MediaFormat of = decoder.getOutputFormat();
-                if (of.containsKey(MediaFormat.KEY_SAMPLE_RATE))
-                    sampleRate = of.getInteger(MediaFormat.KEY_SAMPLE_RATE);
-                if (of.containsKey(MediaFormat.KEY_CHANNEL_COUNT))
-                    channels = of.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
-            } else if (oidx >= 0) {
-                ByteBuffer ob = decoder.getOutputBuffer(oidx);
-                if (info.size > 0 && ob != null) {
-                    ob.position(info.offset);
-                    ob.limit(info.offset + info.size);
-                    int n = info.size;
-                    while (n > 0) {
-                        int r = Math.min(n, chunk.length);
-                        ob.get(chunk, 0, r);
-                        if (pcmOut != null) {
-                            pcmOut.write(chunk, 0, r);
-                        } else if (pcmMem.size() + r <= 48 * 1024 * 1024) {
-                            pcmMem.write(chunk, 0, r);
-                        } else {
-                            pcmOut = new FileOutputStream(pcmFile);
-                            pcmMem.writeTo(pcmOut);
-                            pcmMem = null;
-                            pcmOut.write(chunk, 0, r);
-                        }
-                        analyzer.addPcm(chunk, r, channels, sampleRate);
-                        totalSamples += r / 2;
-                        n -= r;
-                    }
-                }
-                decoder.releaseOutputBuffer(oidx, false);
-                if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) outDone = true;
-            }
-        }
-        decoder.stop();
-        decoder.release();
-        ex.release();
-        if (pcmOut != null) pcmOut.close();
-
-        Loudness.Plan plan = analyzer.finish();
-        double gain = plan.gain;
-        log("xhs " + plan.diag());
-        if (totalSamples == 0 || plan.skip) {
-            // Already loud enough: caller falls back to lossless remux.
-            pcmFile.delete();
-            return false;
-        }
-
-        MediaFormat outFmt = MediaFormat.createAudioFormat("audio/mp4a-latm", sampleRate, channels);
-        outFmt.setInteger(MediaFormat.KEY_BIT_RATE, channels >= 2 ? 192000 : 128000);
-        outFmt.setInteger(MediaFormat.KEY_AAC_PROFILE,
-                MediaCodecInfo.CodecProfileLevel.AACObjectLC);
-        outFmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 262144);
-        MediaCodec encoder = MediaCodec.createEncoderByType("audio/mp4a-latm");
-        encoder.configure(outFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-        MediaMuxer muxer = new MediaMuxer(out.getAbsolutePath(),
-                MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
-        encoder.start();
-        final byte[] pcmBytes = pcmMem != null ? pcmMem.toByteArray() : null;
-        final int[] pcmPos = {0};
-        FileInputStream fis = pcmBytes == null ? new FileInputStream(pcmFile) : null;
-        boolean inDone2 = false, outDone2 = false, muxerStarted = false;
-        int outTrack = -1;
-        long framesQueued = 0;
-        final long totalFramesEnc = totalSamples / Math.max(1, channels);
-        long lastPct = -1;
-        final long encT0 = System.currentTimeMillis();
-        byte[] inChunk = new byte[131072];
-        while (!outDone2) {
-            if (!inDone2) {
-                int idx = encoder.dequeueInputBuffer(10000);
-                if (idx >= 0) {
-                    ByteBuffer ib = encoder.getInputBuffer(idx);
-                    int want = Math.min(inChunk.length, ib.remaining());
-                    int rd;
-                    if (pcmBytes != null) {
-                        int left = pcmBytes.length - pcmPos[0];
-                        if (left <= 0) {
-                            rd = -1;
-                        } else {
-                            rd = Math.min(want, left);
-                            System.arraycopy(pcmBytes, pcmPos[0], inChunk, 0, rd);
-                            pcmPos[0] += rd;
-                        }
-                    } else {
-                        rd = fis.read(inChunk, 0, want);
-                    }
-                    if (rd < 0) {
-                        encoder.queueInputBuffer(idx, 0, 0, 0,
-                                MediaCodec.BUFFER_FLAG_END_OF_STREAM);
-                        inDone2 = true;
-                    } else {
-                        Loudness.apply(inChunk, rd, plan);
-                        ib.clear();
-                        ib.put(inChunk, 0, rd);
-                        long pts = framesQueued * 1000000L / sampleRate;
-                        encoder.queueInputBuffer(idx, 0, rd, pts, 0);
-                        framesQueued += (rd / 2) / Math.max(1, channels);
-                        if (totalFramesEnc > 0) {
-                            long pct = framesQueued * 100 / totalFramesEnc;
-                            if (pct >= lastPct + 5 && pct <= 100) {
-                                lastPct = pct;
-                                String etaTxt = "";
-                                long elapsedMs = System.currentTimeMillis() - encT0;
-                                if (pct >= 10 && framesQueued > 0 && elapsedMs > 500) {
-                                    long etaSec = Math.max(1, Math.round(
-                                            (elapsedMs / 1000.0) * (totalFramesEnc - framesQueued) / framesQueued));
-                                    etaTxt = " · 还剩约" + etaSec + "秒";
-                                }
-                                updateProgress("Zen：处理音频中 " + pct + "%" + etaTxt);
-                            }
-                        }
-                    }
-                }
-            }
-            int oidx = encoder.dequeueOutputBuffer(info, 10000);
-            if (oidx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                outTrack = muxer.addTrack(encoder.getOutputFormat());
-                muxer.start();
-                muxerStarted = true;
-            } else if (oidx >= 0) {
-                ByteBuffer ob = encoder.getOutputBuffer(oidx);
-                if (info.size > 0 && muxerStarted && ob != null) {
-                    ob.position(info.offset);
-                    ob.limit(info.offset + info.size);
-                    muxer.writeSampleData(outTrack, ob, info);
-                }
-                encoder.releaseOutputBuffer(oidx, false);
-                if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) outDone2 = true;
-            }
-        }
-        if (fis != null) fis.close();
-        encoder.stop();
-        encoder.release();
-        if (muxerStarted) muxer.stop();
-        muxer.release();
-        pcmFile.delete();
-        return muxerStarted && out.length() > 0;
-    }
-
-    private static void saveToGallery(Context ctx, File file, String mime, String relDir, String name) throws Exception {
-        if (Build.VERSION.SDK_INT >= 29) {
-            ContentValues cv = new ContentValues();
-            cv.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
-            cv.put(MediaStore.MediaColumns.MIME_TYPE, mime);
-            cv.put(MediaStore.MediaColumns.RELATIVE_PATH, relDir);
-            Uri collection = mime.startsWith("video")
-                    ? MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-                    : MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
-            ContentResolver cr = ctx.getContentResolver();
-            Uri item = cr.insert(collection, cv);
-            if (item == null) {
-                // Some ROMs reject a duplicate display name outright; retry
-                // once with a disambiguated name before giving up.
-                String name2 = name.replaceFirst("(\\.[^.]+)$", "_2$1");
-                cv.put(MediaStore.MediaColumns.DISPLAY_NAME, name2);
-                item = cr.insert(collection, cv);
-                log("insert retry as " + name2 + " -> " + item);
-            }
-            if (item == null) throw new Exception("MediaStore insert failed");
-            OutputStream os = cr.openOutputStream(item);
-            if (os == null) throw new Exception("MediaStore open failed");
-            FileInputStream fis = new FileInputStream(file);
-            byte[] buf = new byte[65536];
-            int n;
-            while ((n = fis.read(buf)) > 0) os.write(buf, 0, n);
-            fis.close();
-            os.close();
-        } else {
-            File dir = new File(Environment.getExternalStoragePublicDirectory(
-                    mime.startsWith("video") ? Environment.DIRECTORY_MOVIES : Environment.DIRECTORY_MUSIC), "Xiaohongshu");
-            if (!dir.exists()) dir.mkdirs();
-            File dst = new File(dir, name);
-            FileInputStream fis = new FileInputStream(file);
-            FileOutputStream fos = new FileOutputStream(dst);
-            byte[] buf = new byte[65536];
-            int n;
-            while ((n = fis.read(buf)) > 0) fos.write(buf, 0, n);
-            fis.close();
-            fos.close();
-        }
-    }
 }

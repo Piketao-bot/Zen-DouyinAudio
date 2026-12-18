@@ -69,12 +69,17 @@ import org.xmlpull.v1.XmlPullParserFactory;
 // "video_dash_manifest" / "logging_info_token"). If discovery is
 // ambiguous or missing, nothing is installed for that layer (fail-open).
 //
-// Identity capture: hook the discovered video_versions accessor; every
-// call records (media, urls, time). The playing reel/feed video calls
-// it, so the most recent capture before the ... sheet opens is the
-// current post. View tags in the sheet/activity decor are also scanned
-// for a Media instance. Diag logs capture age + media id so a wrong
-// capture is diagnosable from Zen's test.
+// Save entry (1.6bug14, Zen decision): copy-link, like Threads.
+// Copy once = save video, copy the same post again within 2min =
+// save audio, duplicate fires within 2s ignored. The official
+// ... menu is untouched (no overlay buttons, no sheet binding).
+// Copy funnel verified in IG 459.0.0.47.68: X.0R8h static
+// share-link dispatch (A02 media Function0 / A03+A04 ReelItem),
+// gated on share-target enum COPY_LINK; the Media dict is
+// resolved deterministically from the supplier capture /
+// ReelItem field graph (shallowest unique dict, refuse on
+// ambiguity), never from latest capture, so no cross-post mixup.
+// Capture layers below remain diag-only.
 //
 // Ad-blocking (test10+): view-label hiding. test8/9 boundary hooks
 // never saw the cached delivery path and taxed scrolling, so they are
@@ -91,11 +96,14 @@ public class InstagramHook {
     private static final String MEDIA_CLASS = "com.instagram.feed.media.Media";
     private static final String REL_DIR = "Movies/Instagram";
     private static final String REL_DIR_AUDIO = "Music/Instagram";
-    private static final String OVERLAY_TAG = "zen_ig_overlay";
     private static final long CAPTURE_MAX_AGE_MS = 180000;
-    // test28: home-feed media is captured continuously from feed
-    // accessor calls; freeze latest pre-sheet within 60s.
-    private static final long FREEZE_MAX_AGE_MS = 60000; // test28 home feed
+    // 1.6bug14 copy-link save state: key -> {atMs, audioFlag}.
+    private static final long SECOND_COPY_WINDOW_MS = 120000;
+    private static final java.util.concurrent.ConcurrentHashMap<String, long[]>
+            lastCopy =
+            new java.util.concurrent.ConcurrentHashMap<String, long[]>();
+    private static volatile boolean copyHookInstalled;
+    private static volatile boolean captureInstalled;
 
     private static volatile ClassLoader loader;
     private static volatile Context appCtx;
@@ -119,14 +127,15 @@ public class InstagramHook {
             bundle = b; video = v; id = i;
         }
     }
-    private static volatile boolean toast1Shown;
-    private static volatile boolean toast2Shown;
-    private static volatile long lastSummaryAt;
-    private static volatile boolean sheetPresent;
-    private static volatile long lastSheetLogAt;
     private static volatile long lastExcLogAt;
-    private static volatile int scanCount;
-
+    // Capture layers are diag-only since 1.6bug14 (copy-link
+    // binding is deterministic; no sheet freeze).
+    // 1.6bug32: audit found no consumer at all (history /
+    // lastMedia / net urls are written, never read by the
+    // copy-link save path), while the hooks tax every
+    // accessor/tree read and URL construction. Default OFF;
+    // code kept so a future diag build can flip one flag.
+    private static final boolean CAPTURE_LAYERS_ENABLED = false;
     private static volatile Object lastMedia;
     private static volatile List<String> lastUrls;
     private static volatile Object lastUrlsMedia;
@@ -135,11 +144,6 @@ public class InstagramHook {
     private static volatile long lastDashAt;
     private static volatile long lastCaptureAt;
     private static volatile int captureCount;
-    // 1.4.5: timestamped complete captures. Sheet-open can trigger
-    // preload of the NEXT reel (diag 06:32:43: captures=0 at sheet
-    // candidate, then dash capture during sheet opening froze the
-    // wrong media). Freeze only from history strictly before the
-    // sheet was first seen; sheet-time captures are never used.
     private static final class CaptureEntry {
         Object media;
         List<String> urls;
@@ -154,26 +158,15 @@ public class InstagramHook {
     }
     private static final List<CaptureEntry> captureHistory =
             new ArrayList<CaptureEntry>();
-    private static volatile long frozenCaptureAgeMs = -1;
-    private static volatile long frozenStaleAgeMs = -1;
-    // test22: capture frozen at sheet-open; preload of the next
-    // Reel must not change what the two save buttons download.
-    private static volatile Object frozenMedia;
-    private static volatile List<String> frozenUrls;
-    private static volatile String frozenDash;
-    private static volatile String frozenId;
-    private static volatile long frozenAt;
-    private static volatile int frozenGeneration;
-    // 1.4.2: debounce duplicate save clicks (same frozen id + type
-    // within 5s) so a double-tap does not toast "still saving".
-    private static volatile String lastSaveClickId;
-    private static volatile Boolean lastSaveClickVideo;
-    private static volatile long lastSaveClickAt;
-    // test5 multi-layer capture counters/state
+    private static volatile Object lastBroadMedia;
     private static volatile Object lastCtorMedia;
     private static volatile long lastCtorAt;
     private static volatile String lastNetUrl;
     private static volatile long lastNetAt;
+    // 1.6bug10: recent net-captured mp4 urls, to cross-check
+    // which post-sheet candidate is actually playing.
+    private static final List<Object[]> netUrlHistory =
+            new ArrayList<Object[]>(); // {url, at}
     private static volatile int vvCalls, carouselCalls, dashCalls, idCalls;
     private static volatile int anyAccessorCalls, ctorCalls, saveRepoCalls, netCalls;
     private static final java.util.concurrent.ConcurrentHashMap<String, Integer>
@@ -193,6 +186,10 @@ public class InstagramHook {
     private static final java.util.WeakHashMap<View, java.util.List<View>>
             collapsedGroups =
             new java.util.WeakHashMap<View, java.util.List<View>>();
+    // 1.6bug41: rows with a layout guard installed (below).
+    private static final java.util.WeakHashMap<View, Boolean>
+            collapseGuardInstalled =
+            new java.util.WeakHashMap<View, Boolean>();
     // test33: no alpha two-phase (flash remained); collapse
     // immediately in the same sweep that finds the label.
     private static volatile long lastAdSkipLogAt;
@@ -239,7 +236,9 @@ public class InstagramHook {
 
     public static void init(XC_LoadPackage.LoadPackageParam lpparam) {
         loader = lpparam.classLoader;
-        log("init instagram 457-target auto-adapt test36 promo-fix");
+        log("init instagram 1.6bug38 copy-link save + adblock sweep"
+                + " clips observe-only + crash diag");
+        installCrashDiag();
         // test18 cold start: sponsored labels can be bound from cache
         // before dex discovery finishes, so install the setText hook
         // and start the sweep before anything else.
@@ -249,14 +248,29 @@ public class InstagramHook {
         // Boundary NETEGO hooks and bind prehide stay disabled
         // (lag/flash); sweep never restores collapsed rows.
         installViewLabelAdBlock();
+        installPandoAdFilter();
+        installClipsAdBlockSeed();
+        installUserTouchGuard();
         startColdStartSweep();
+        // 1.6bug11: start discovery at init, not Application
+        // onCreate; fast path needs no Context.
+        startDiscovery();
         try {
             XposedHelpers.findAndHookMethod(Application.class, "onCreate",
                     new XC_MethodHook() {
                         @Override
                         protected void afterHookedMethod(MethodHookParam param) {
                             appCtx = (Context) param.thisObject;
-                            diag("diag file init: hook loaded, Download/ZenInstagramDiag.txt");
+                            String crashHandler = "?";
+                            try {
+                                Thread.UncaughtExceptionHandler h =
+                                        Thread.getDefaultUncaughtExceptionHandler();
+                                crashHandler = h == null ? "null"
+                                        : h.getClass().getName();
+                            } catch (Throwable ignored) {
+                            }
+                            diag("diag file init: hook loaded, Download/ZenInstagramDiag.txt"
+                                    + " crashHandler=" + crashHandler);
                             startDiscovery();
                         }
                     });
@@ -278,7 +292,963 @@ public class InstagramHook {
         } catch (Throwable t) {
             log("activity hook failed: " + t);
         }
-        startSheetPolling();
+    }
+
+    // 1.6bug29 data-layer ad filter: view-level swipe fought
+    // Zen's own scrolling (diag 21:44 stage 0-13, ad kept
+    // bouncing back). Filter ad Media trees (is_ad /
+    // is_sponsored / sponsor_tags, verified in IG 459 dex)
+    // out of Pando list results before they reach the feed /
+    // Reels list; view swipe stays as fallback only.
+    private static volatile boolean pandoFilterInstalled;
+    private static final java.util.concurrent.atomic.AtomicInteger
+            pandoRemoved = new java.util.concurrent.atomic.AtomicInteger();
+
+    // 1.6bug31 audit: bug29 hooked EVERY List-returning
+    // TreeJNI method and mutated the result in place, but
+    // TreeJNI returns Guava ImmutableList -- iterator.remove
+    // throws, so nothing was ever filtered, while every
+    // string/int/enum/tree list in IG paid reflective isAd
+    // probing (sponsor_tags presence alone could have
+    // emptied normal lists had removal worked). Now: only
+    // the four tree-list getters, strict boolean is_ad /
+    // is_sponsored only (no sponsor_tags presence, no unit
+    // enum), filtered copy via setResult, never empty-out
+    // a non-empty list (false-positive / pagination guard).
+    //
+    // 1.6bug32 audit: bug31 still had silent-failure gates.
+    // (a) Optional-wrapped results were dropped by the
+    // instanceof List check (459 dex returns ImmutableList
+    // directly, but unwrap defensively and rewrap in the
+    // same Optional type; a failed rewrap is counted and
+    // logged, never swallowed).
+    // (b) Elements are usually NOT TreeJNI: IG 459 Media
+    // (X.09am) extends Object, a dict whose fields are read
+    // through (int hash)->boolean accessors, so the
+    // isInstance(first) gate skipped every media list.
+    // Probe dict elements by hash, validating each accessor
+    // once per class against a nonsense field hash (an
+    // accessor that answers true/non-null for a field that
+    // cannot exist is not field-keyed and is excluded).
+    // (c) Nested ads: feed/clips wrappers carry the ad
+    // Media under "media"/"ad_media"; probe one nested
+    // level through (int)->Object accessors / getTreeValue.
+    // (d) copyOf failures were swallowed by the outer catch
+    // (e.g. kept list containing nulls, or a result class
+    // without copyOf): fall back copyOf(ImmutableList),
+    // then a plain ArrayList only when the original was
+    // not an ImmutableList (a caller checkcast to
+    // ImmutableList must never be fed an ArrayList), else
+    // keep the original and log+count it.
+    // (e) No counters: diag could not tell "never called"
+    // from "called, no ads" from "ads seen, copy failed".
+    // Counters below ride the 30s heartbeat diag.
+    // (f) Tax: per-field+element-class verdict cache. A
+    // field whose elements have no ad accessor at all
+    // (video_versions, carousel_media, ...) early-exits on
+    // later calls after one identity-class check, instead
+    // of iterating and probing every element every time.
+    private static volatile java.lang.reflect.Method treeOptBoolMethod;
+    private static volatile java.lang.reflect.Method treeBoolMethod;
+    private static volatile java.lang.reflect.Method treeValueMethod;
+    private static volatile Class<?> treeJniClass;
+    private static final java.util.concurrent.atomic.AtomicInteger
+            pandoCalls = new java.util.concurrent.atomic.AtomicInteger();
+    private static final java.util.concurrent.atomic.AtomicInteger
+            pandoLists = new java.util.concurrent.atomic.AtomicInteger();
+    private static final java.util.concurrent.atomic.AtomicInteger
+            pandoAdSeen = new java.util.concurrent.atomic.AtomicInteger();
+    private static final java.util.concurrent.atomic.AtomicInteger
+            pandoNestedAd = new java.util.concurrent.atomic.AtomicInteger();
+    private static final java.util.concurrent.atomic.AtomicInteger
+            pandoOptional = new java.util.concurrent.atomic.AtomicInteger();
+    private static final java.util.concurrent.atomic.AtomicInteger
+            pandoCopyFail = new java.util.concurrent.atomic.AtomicInteger();
+    private static final java.util.concurrent.atomic.AtomicInteger
+            pandoAllAd = new java.util.concurrent.atomic.AtomicInteger();
+    private static final java.util.concurrent.atomic.AtomicInteger
+            pandoSkippedField =
+            new java.util.concurrent.atomic.AtomicInteger();
+    // element class -> validated (int)->boolean accessors;
+    // empty list = class has no ad accessor (early exit).
+    private static final java.util.concurrent.ConcurrentHashMap
+            <Class<?>, java.util.List<java.lang.reflect.Method>>
+            dictBoolAccessors = new java.util.concurrent
+                    .ConcurrentHashMap<Class<?>,
+                    java.util.List<java.lang.reflect.Method>>();
+    private static final java.util.concurrent.ConcurrentHashMap
+            <Class<?>, java.util.List<java.lang.reflect.Method>>
+            dictObjectAccessors = new java.util.concurrent
+                    .ConcurrentHashMap<Class<?>,
+                    java.util.List<java.lang.reflect.Method>>();
+    // "method|field|elementClass" -> probeable?
+    private static final java.util.concurrent.ConcurrentHashMap
+            <String, Boolean> pandoFieldProbeable =
+            new java.util.concurrent.ConcurrentHashMap<String, Boolean>();
+    // Element -> ad kind verdict; feed lists are re-read on
+    // every bind, probing must not repeat per read.
+    private static final java.util.WeakHashMap<Object, Integer>
+            pandoVerdicts = new java.util.WeakHashMap<Object, Integer>();
+    private static final int PANDO_NONSENSE_HASH =
+            "zen_no_such_field_9f3b".hashCode();
+    private static final String[] PANDO_NESTED_KEYS =
+            {"media", "ad_media", "clips_item", "item"};
+    // 1.6bug37 (IG 459 exact-package audit): XDTMediaDict
+    // (X.09am) has NO is_ad / is_sponsored field at all --
+    // that is why adSeen stayed 0 while Binance Reels ads
+    // leaked (diag 12-17 17:50, calls=9 lists=2 adSeen=0).
+    // Its ad proof fields are: injected (bool),
+    // boosted_by_sponsor / is_currently_promoting_by_sponsor
+    // (bool), ad_metadata / ad_tag / ctm_ads_info /
+    // multi_ads_info / ad_preview_config (object, null on
+    // organic). sponsor_tags alone is NOT proof (branded
+    // organic posts carry it) and stays unused. Reels ads
+    // additionally arrive via ClipsSponsoredContent
+    // injection, not the organic tree list at all; see
+    // installClipsAdBlockSeed below.
+    private static final String[] PANDO_BOOL_PROOF =
+            {"is_ad", "is_sponsored", "injected",
+             "boosted_by_sponsor",
+             "is_currently_promoting_by_sponsor"};
+    private static final String[] PANDO_OBJ_PROOF =
+            {"ad_metadata", "ad_tag", "ctm_ads_info",
+             "multi_ads_info", "ad_preview_config"};
+    private static final java.util.concurrent.atomic.AtomicInteger
+            pandoProofBool = new java.util.concurrent.atomic.AtomicInteger();
+    private static final java.util.concurrent.atomic.AtomicInteger
+            pandoProofObj = new java.util.concurrent.atomic.AtomicInteger();
+    private static final java.util.concurrent.atomic.AtomicInteger
+            clipsInjectBlocked =
+            new java.util.concurrent.atomic.AtomicInteger();
+    private static final java.util.concurrent.atomic.AtomicInteger
+            clipsFetchBlocked =
+            new java.util.concurrent.atomic.AtomicInteger();
+    private static final java.util.concurrent.atomic.AtomicInteger
+            viewSkipRv = new java.util.concurrent.atomic.AtomicInteger();
+    private static final java.util.concurrent.atomic.AtomicInteger
+            viewSkipSwipe = new java.util.concurrent.atomic.AtomicInteger();
+    private static final java.util.Set<String> pandoListFieldsSeen =
+            java.util.Collections.synchronizedSet(
+                    new java.util.HashSet<String>());
+
+    private static String pandoStats() {
+        return "pando calls=" + pandoCalls.get()
+                + " lists=" + pandoLists.get()
+                + " adSeen=" + pandoAdSeen.get()
+                + " nested=" + pandoNestedAd.get()
+                + " removed=" + pandoRemoved.get()
+                + " optional=" + pandoOptional.get()
+                + " copyFail=" + pandoCopyFail.get()
+                + " allAd=" + pandoAllAd.get()
+                + " fieldSkip=" + pandoSkippedField.get()
+                + " proofBool=" + pandoProofBool.get()
+                + " proofObj=" + pandoProofObj.get()
+                + " clipsInjectWouldBlock=" + clipsInjectBlocked.get()
+                + " clipsFetchWouldBlock=" + clipsFetchBlocked.get()
+                + " viewSkipRv=" + viewSkipRv.get()
+                + " viewSkipSwipe=" + viewSkipSwipe.get();
+    }
+
+    // Validated (int)->boolean / (int)->Object accessors of
+    // a dict class, discovered on first sight of an instance.
+    private static java.util.List<java.lang.reflect.Method>
+            dictAccessors(Object el, boolean wantBoolean) {
+        java.util.concurrent.ConcurrentHashMap<Class<?>,
+                java.util.List<java.lang.reflect.Method>> cache =
+                wantBoolean ? dictBoolAccessors : dictObjectAccessors;
+        Class<?> cls = el.getClass();
+        java.util.List<java.lang.reflect.Method> hit = cache.get(cls);
+        if (hit != null) return hit;
+        java.util.List<java.lang.reflect.Method> found =
+                new ArrayList<java.lang.reflect.Method>();
+        try {
+            for (java.lang.reflect.Method m : cls.getMethods()) {
+                if (java.lang.reflect.Modifier.isStatic(
+                        m.getModifiers())) continue;
+                if (m.getParameterTypes().length != 1
+                        || m.getParameterTypes()[0] != int.class)
+                    continue;
+                Class<?> rt = m.getReturnType();
+                if (wantBoolean) {
+                    if (rt != boolean.class && rt != Boolean.class)
+                        continue;
+                } else {
+                    if (rt.isPrimitive() || rt == String.class
+                            || Number.class.isAssignableFrom(rt)
+                            || rt == Boolean.class
+                            || java.util.Collection.class
+                                    .isAssignableFrom(rt)
+                            || rt.isEnum()) continue;
+                }
+                try {
+                    m.setAccessible(true);
+                    // Field-keyed accessors answer false/null
+                    // for a field that cannot exist.
+                    Object probe = m.invoke(el,
+                            Integer.valueOf(PANDO_NONSENSE_HASH));
+                    if (wantBoolean
+                            ? Boolean.TRUE.equals(probe)
+                            : probe != null) continue;
+                    found.add(m);
+                } catch (Throwable ignored) {}
+            }
+        } catch (Throwable ignored) {}
+        java.util.List<java.lang.reflect.Method> prev =
+                cache.putIfAbsent(cls, found);
+        return prev != null ? prev : found;
+    }
+
+    private static boolean treeBoolField(Object tree, String field) {
+        try {
+            java.lang.reflect.Method opt = treeOptBoolMethod;
+            if (opt != null) {
+                return Boolean.TRUE.equals(opt.invoke(tree, field));
+            }
+            java.lang.reflect.Method m = treeBoolMethod;
+            return m != null
+                    && Boolean.TRUE.equals(m.invoke(tree, field));
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    // Strict ad proof for one list element, depth<=1 nest.
+    // Returns 0=not proven, 1=direct, 2=nested.
+    private static int adElementKind(Object el, int depth) {
+        if (el == null) return 0;
+        if (depth == 0) {
+            synchronized (pandoVerdicts) {
+                Integer v = pandoVerdicts.get(el);
+                if (v != null) return v.intValue();
+            }
+            int kind = adElementKindInner(el, 0);
+            synchronized (pandoVerdicts) {
+                pandoVerdicts.put(el, Integer.valueOf(kind));
+            }
+            return kind;
+        }
+        return adElementKindInner(el, depth);
+    }
+
+    private static int adElementKindInner(Object el, int depth) {
+        try {
+            if (treeJniClass != null && treeJniClass.isInstance(el)) {
+                for (String f : PANDO_BOOL_PROOF) {
+                    if (treeBoolField(el, f)) {
+                        pandoProofBool.incrementAndGet();
+                        return depth == 0 ? 1 : 2;
+                    }
+                }
+                if (treeValueMethod != null) {
+                    for (String f : PANDO_OBJ_PROOF) {
+                        try {
+                            if (treeValueMethod.invoke(el, f,
+                                    treeJniClass) != null) {
+                                pandoProofObj.incrementAndGet();
+                                return depth == 0 ? 1 : 2;
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                }
+                if (depth == 0 && treeValueMethod != null) {
+                    for (String key : PANDO_NESTED_KEYS) {
+                        try {
+                            Object nested = treeValueMethod.invoke(
+                                    el, key, treeJniClass);
+                            if (nested != null && nested != el
+                                    && adElementKind(nested, 1) != 0)
+                                return 2;
+                        } catch (Throwable ignored) {}
+                    }
+                }
+                return 0;
+            }
+            // Dict element (e.g. Media X.09am): (int)->boolean
+            // by field-name hash, same hashes the generic
+            // tree access layer already relies on.
+            for (java.lang.reflect.Method m
+                    : dictAccessors(el, true)) {
+                for (String f : PANDO_BOOL_PROOF) {
+                    try {
+                        if (Boolean.TRUE.equals(m.invoke(el,
+                                Integer.valueOf(f.hashCode())))) {
+                            pandoProofBool.incrementAndGet();
+                            return depth == 0 ? 1 : 2;
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            }
+            for (java.lang.reflect.Method m
+                    : dictAccessors(el, false)) {
+                for (String f : PANDO_OBJ_PROOF) {
+                    try {
+                        Object v = m.invoke(el,
+                                Integer.valueOf(f.hashCode()));
+                        if (v != null && !(v instanceof String)
+                                && !(v instanceof Number)
+                                && !(v instanceof Boolean)
+                                && !(v instanceof
+                                        java.util.Collection)
+                                && !(v instanceof java.util.Map)) {
+                            pandoProofObj.incrementAndGet();
+                            return depth == 0 ? 1 : 2;
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            }
+            if (depth == 0) {
+                for (java.lang.reflect.Method m
+                        : dictAccessors(el, false)) {
+                    for (String key : PANDO_NESTED_KEYS) {
+                        try {
+                            Object nested = m.invoke(el,
+                                    Integer.valueOf(key.hashCode()));
+                            if (nested != null && nested != el
+                                    && !(nested instanceof String)
+                                    && !(nested instanceof Number)
+                                    && !(nested instanceof Boolean)
+                                    && !(nested instanceof
+                                            java.util.Collection)
+                                    && adElementKind(nested, 1) != 0)
+                                return 2;
+                        } catch (Throwable ignored) {}
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return 0;
+    }
+
+    private static boolean elementProbeable(Object el) {
+        if (el == null) return false;
+        if (treeJniClass != null && treeJniClass.isInstance(el))
+            return true;
+        return !dictAccessors(el, true).isEmpty()
+                || !dictAccessors(el, false).isEmpty();
+    }
+
+    // Unwrap java.util.Optional / Guava Optional reflectively.
+    // Returns inner value, or null when res is not an Optional
+    // (or is an empty one; caller distinguishes via isOptional).
+    private static boolean isOptionalLike(Object res) {
+        if (res == null) return false;
+        String n = res.getClass().getName();
+        return "java.util.Optional".equals(n)
+                || n.endsWith(".Optional")
+                || n.contains("$Optional");
+    }
+
+    private static Object optionalInner(Object res) {
+        try {
+            Object present = res.getClass()
+                    .getMethod("isPresent").invoke(res);
+            if (!Boolean.TRUE.equals(present)) return null;
+            return res.getClass().getMethod("get").invoke(res);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static Object optionalWrap(Object origOptional,
+            Object inner) {
+        Class<?> cls = origOptional.getClass();
+        for (String name : new String[]{"ofNullable", "of"}) {
+            try {
+                return cls.getMethod(name, Object.class)
+                        .invoke(null, inner);
+            } catch (Throwable ignored) {}
+        }
+        return null;
+    }
+
+    private static void installPandoAdFilter() {
+        if (pandoFilterInstalled) return;
+        try {
+            Class<?> tree = Class.forName("com.facebook.pando.TreeJNI",
+                    false, loader);
+            treeJniClass = tree;
+            try {
+                treeOptBoolMethod = tree.getMethod(
+                        "getOptionalBooleanValue", String.class);
+            } catch (Throwable ignored) {}
+            treeBoolMethod = tree.getMethod("getBooleanValue",
+                    String.class);
+            try {
+                treeValueMethod = tree.getMethod("getTreeValue",
+                        String.class, Class.class);
+            } catch (Throwable ignored) {}
+            String[] names = {"getTreeList", "getOptionalTreeList",
+                    "getTreeListByHashCode",
+                    "getOptionalTreeListByHashCode"};
+            int hooked = 0;
+            for (final String name : names) {
+                try {
+                    XposedBridge.hookAllMethods(tree, name,
+                            new XC_MethodHook() {
+                        @Override protected void afterHookedMethod(
+                                MethodHookParam param) {
+                            pandoCalls.incrementAndGet();
+                            try {
+                                Object res = param.getResult();
+                                boolean optional = false;
+                                if (!(res instanceof java.util.List)
+                                        && isOptionalLike(res)) {
+                                    Object inner = optionalInner(res);
+                                    if (!(inner instanceof
+                                            java.util.List)) return;
+                                    optional = true;
+                                    pandoOptional.incrementAndGet();
+                                    res = inner;
+                                }
+                                if (!(res instanceof java.util.List))
+                                    return;
+                                java.util.List<?> list =
+                                        (java.util.List<?>) res;
+                                int size = list.size();
+                                if (size == 0 || size > 1000) return;
+                                Object first = null;
+                                for (Object o : list) {
+                                    if (o != null) { first = o; break; }
+                                }
+                                if (first == null) return;
+                                // Field-name early exit: a field
+                                // whose element class has no ad
+                                // accessor is not re-probed.
+                                String fieldKey = name + "|"
+                                        + pandoFieldArg(param) + "|"
+                                        + first.getClass().getName();
+                                Boolean probeable =
+                                        pandoFieldProbeable.get(fieldKey);
+                                if (probeable == null) {
+                                    // Mixed lists: one probeable
+                                    // element class anywhere makes
+                                    // the field worth probing.
+                                    boolean any = false;
+                                    java.util.HashSet<Class<?>> seen =
+                                            new java.util
+                                                    .HashSet<Class<?>>();
+                                    for (Object o : list) {
+                                        if (o == null || !seen.add(
+                                                o.getClass())) continue;
+                                        if (elementProbeable(o)) {
+                                            any = true;
+                                            break;
+                                        }
+                                    }
+                                    probeable = Boolean.valueOf(any);
+                                    pandoFieldProbeable.putIfAbsent(
+                                            fieldKey, probeable);
+                                }
+                                if (!probeable.booleanValue()) {
+                                    pandoSkippedField
+                                            .incrementAndGet();
+                                    return;
+                                }
+                                pandoLists.incrementAndGet();
+                                // 1.6bug37: prove which tree
+                                // lists actually reach the
+                                // filter (field + element
+                                // class, once each, capped).
+                                if (pandoListFieldsSeen.size() < 40
+                                        && pandoListFieldsSeen.add(
+                                                fieldKey)) {
+                                    diag("adblock pando list field="
+                                            + pandoFieldArg(param)
+                                            + " method=" + name
+                                            + " size=" + size
+                                            + " el=" + first.getClass()
+                                                    .getName());
+                                }
+                                java.util.List<Object> kept = null;
+                                int removed = 0;
+                                for (int i = 0; i < size; i++) {
+                                    Object o = list.get(i);
+                                    int kind = o == null ? 0
+                                            : adElementKind(o, 0);
+                                    if (kind != 0) {
+                                        removed++;
+                                        pandoAdSeen.incrementAndGet();
+                                        if (kind == 2)
+                                            pandoNestedAd
+                                                    .incrementAndGet();
+                                        if (kept == null) {
+                                            kept = new ArrayList<Object>(
+                                                    size);
+                                            for (int j = 0; j < i; j++)
+                                                kept.add(list.get(j));
+                                        }
+                                    } else if (kept != null) {
+                                        kept.add(o);
+                                    }
+                                }
+                                if (removed == 0 || kept == null) return;
+                                if (kept.isEmpty()) {
+                                    int n = pandoAllAd
+                                            .incrementAndGet();
+                                    if (n <= 5 || n % 20 == 0)
+                                        diag("adblock pando all-ad list"
+                                                + " kept size=" + size
+                                                + " method=" + name);
+                                    return;
+                                }
+                                Object filtered = immutableCopy(
+                                        res, kept);
+                                if (filtered == null) {
+                                    int n = pandoCopyFail
+                                            .incrementAndGet();
+                                    if (n <= 5 || n % 20 == 0)
+                                        diag("adblock pando copyOf"
+                                                + " failed, original kept"
+                                                + " method=" + name
+                                                + " size=" + size
+                                                + " removed=" + removed
+                                                + " resClass="
+                                                + res.getClass().getName());
+                                    return;
+                                }
+                                if (optional) {
+                                    Object wrapped = optionalWrap(
+                                            param.getResult(), filtered);
+                                    if (wrapped == null) {
+                                        int n = pandoCopyFail
+                                                .incrementAndGet();
+                                        if (n <= 5 || n % 20 == 0)
+                                            diag("adblock pando optional"
+                                                    + " rewrap failed,"
+                                                    + " original kept"
+                                                    + " method=" + name);
+                                        return;
+                                    }
+                                    filtered = wrapped;
+                                }
+                                param.setResult(filtered);
+                                int total = pandoRemoved
+                                        .addAndGet(removed);
+                                if (total <= 5 || total % 20 == 0)
+                                    diag("adblock pando removed="
+                                            + removed + " total="
+                                            + total + " method=" + name
+                                            + " " + pandoStats());
+                            } catch (Throwable t) {
+                                int n = pandoCopyFail
+                                        .incrementAndGet();
+                                if (n <= 5)
+                                    diag("adblock pando hook error"
+                                            + " method=" + name
+                                            + ": " + t);
+                            }
+                        }
+                    });
+                    hooked++;
+                } catch (Throwable t) {
+                    diag("adblock pando hook failed " + name
+                            + ": " + t);
+                }
+            }
+            pandoFilterInstalled = hooked > 0;
+            diag("adblock pando filter installed=" + hooked
+                    + " optBool=" + (treeOptBoolMethod != null)
+                    + " treeValue=" + (treeValueMethod != null));
+        } catch (Throwable t) {
+            diag("adblock pando filter failed: " + t);
+        }
+    }
+
+
+    // 1.6bug37: Reels ads are NOT in the organic Pando
+    // list. IG 459 exact-package audit: they are fetched
+    // separately (ClipsSponsoredContentFetcher X.0CKn,
+    // A0Z = fetchSponsoredContent, 14 params -> boolean)
+    // and injected into the clips list by
+    // ClipsSponsoredContentInjector X.0COn (EAD =
+    // inject(rlQ,07Iq,05fg,int)->Integer position, GlX =
+    // pushupInjectedItems) and the in-stream variant
+    // X.0CZp (EAD, "ClipsInStreamSponsoredContentInjector"
+    // strings). Seed names verified in 459.0.0.47.68 and
+    // gated on exact method shapes (same pattern as copy
+    // hook seed X.0R8h): on shape mismatch nothing
+    // installs for that class (fail-open, diag says so).
+    //
+    // 1.6bug38: bug37 BLOCKED here (EAD setResult(null),
+    // GlX setResult(null), A0Z setResult(FALSE)) and Zen's
+    // IG crashed while scrolling: diag 12-17 18:03:28
+    // "clips inject blocked #1", 18:03:38 process restart
+    // (init again); second run 18:03:59 inject blocked #1
+    // then diag ends, crash reported. Fetcher never fired
+    // (clipsFetchBlocked=0), so the injector hooks are the
+    // suspects -- most likely EAD's null return being
+    // unboxed / used as a position by the caller. The
+    // bug37 comment "null = not inserted" was an
+    // unverified assumption. No-crash beats ad-blocking:
+    // all three hooks are now OBSERVE-ONLY (count + diag
+    // would-block, plus the real return value read in
+    // afterHook). They never setResult and never touch
+    // args. Do not re-enable blocking, and do not guess
+    // sentinel returns (-1 etc.), until observe diag
+    // proves what EAD/A0Z return on their own and the
+    // crash diag below confirms the bug37 stack.
+    private static volatile boolean clipsAdBlockInstalled;
+
+    private static boolean shapeIs(Method m, String name,
+            int params, Class<?> ret) {
+        return m.getName().equals(name)
+                && m.getParameterTypes().length == params
+                && m.getReturnType() == ret;
+    }
+
+    private static synchronized void installClipsAdBlockSeed() {
+        if (clipsAdBlockInstalled) return;
+        clipsAdBlockInstalled = true;
+        int hooked = 0;
+        // Injectors: EAD returns insertion position Integer.
+        // Whether null is a legal "not inserted" return is
+        // UNVERIFIED (bug37 crash, see above): observe-only.
+        for (String clsName : new String[]{"X.0COn", "X.0CZp"}) {
+            try {
+                Class<?> cls = Class.forName(clsName, false, loader);
+                Method ead = null, glx = null;
+                for (Method m : cls.getDeclaredMethods()) {
+                    if (shapeIs(m, "EAD", 4, Integer.class)
+                            && m.getParameterTypes()[3] == int.class)
+                        ead = m;
+                    if (shapeIs(m, "GlX", 6, void.class)
+                            && m.getParameterTypes()[0] == String.class
+                            && java.util.List.class.isAssignableFrom(
+                                    m.getParameterTypes()[1]))
+                        glx = m;
+                }
+                if (ead == null) {
+                    diag("adblock clips injector seed shape miss "
+                            + clsName);
+                    continue;
+                }
+                final String seedCls = clsName;
+                XposedBridge.hookAllMethods(cls, "EAD", new XC_MethodHook() {
+                    private final ThreadLocal<Integer> seq =
+                            new ThreadLocal<Integer>();
+                    @Override protected void beforeHookedMethod(
+                            MethodHookParam param) {
+                        try {
+                            if (param.args == null
+                                    || param.args.length != 4) return;
+                            int n = clipsInjectBlocked
+                                    .incrementAndGet();
+                            seq.set(Integer.valueOf(n));
+                            // 1.6bug40: dex-verified native
+                            // rejection code 6 =
+                            // AD_POSITION_IS_PASSED. Caller
+                            // invalidates candidate, no
+                            // pushup, no retry. null NPEs,
+                            // 0 lies success.
+                            param.setResult(Integer.valueOf(6));
+                            if (n <= 5 || n % 20 == 0)
+                                diag("adblock clips inject"
+                                        + " blocked6 #" + n
+                                        + " " + seedCls
+                                        + " " + pandoStats());
+                        } catch (Throwable ignored) {}
+                    }
+                    @Override protected void afterHookedMethod(
+                            MethodHookParam param) {
+                        try {
+                            Integer n = seq.get();
+                            seq.remove();
+                            if (n == null) return;
+                            int v = n.intValue();
+                            if (v <= 5 || v % 20 == 0)
+                                diag("adblock clips inject"
+                                        + " observe result #" + v
+                                        + " " + seedCls + " EAD="
+                                        + param.getResult()
+                                        + (param.hasThrowable()
+                                                ? " threw="
+                                                        + param.getThrowable()
+                                                : ""));
+                        } catch (Throwable ignored) {}
+                    }
+                });
+                hooked++;
+                if (glx != null) {
+                    XposedBridge.hookAllMethods(cls, "GlX", new XC_MethodHook() {
+                        @Override protected void beforeHookedMethod(
+                                MethodHookParam param) {
+                            try {
+                                if (param.args == null
+                                        || param.args.length != 6)
+                                    return;
+                                int n = clipsInjectBlocked
+                                        .incrementAndGet();
+                                param.setResult(null);
+                                if (n <= 5 || n % 20 == 0)
+                                    diag("adblock clips pushup"
+                                            + " blocked #" + n
+                                            + " " + seedCls + " "
+                                            + pandoStats());
+                            } catch (Throwable ignored) {}
+                        }
+                    });
+                    hooked++;
+                }
+            } catch (Throwable t) {
+                diag("adblock clips injector seed failed "
+                        + clsName + ": " + t);
+            }
+        }
+        // Fetcher: A0Z fetchSponsoredContent -> boolean.
+        // bug37 forced FALSE; it never fired in Zen's diag
+        // (clipsFetchBlocked=0) so it is not the crash
+        // suspect, but observe-only like the rest: no
+        // unverified return-value forcing anywhere here.
+        try {
+            Class<?> cls = Class.forName("X.0CKn", false, loader);
+            Method fetch = null;
+            for (Method m : cls.getDeclaredMethods()) {
+                if ((shapeIs(m, "A0Z", 14, boolean.class) || shapeIs(m, "A0Z", 15, boolean.class))
+                        && m.getParameterTypes()[3] == String.class
+                        && java.util.List.class.isAssignableFrom(
+                                m.getParameterTypes()[5])
+                        && java.util.Map.class.isAssignableFrom(
+                                m.getParameterTypes()[7]))
+                    fetch = m;
+            }
+            if (fetch == null) {
+                diag("adblock clips fetcher seed shape miss X.0CKn");
+            } else {
+                XposedBridge.hookAllMethods(cls, "A0Z", new XC_MethodHook() {
+                    private final ThreadLocal<Integer> seq =
+                            new ThreadLocal<Integer>();
+                    @Override protected void beforeHookedMethod(
+                            MethodHookParam param) {
+                        try {
+                            if (param.args == null
+                                    || param.args.length < 14)
+                                return;
+                            int n = clipsFetchBlocked
+                                    .incrementAndGet();
+                            seq.set(Integer.valueOf(n));
+                            param.setResult(Boolean.FALSE);
+                            if (n <= 5 || n % 20 == 0)
+                                diag("adblock clips fetch"
+                                        + " blocked #" + n
+                                        + " " + pandoStats());
+                        } catch (Throwable ignored) {}
+                    }
+                    @Override protected void afterHookedMethod(
+                            MethodHookParam param) {
+                        try {
+                            Integer n = seq.get();
+                            seq.remove();
+                            if (n == null) return;
+                            int v = n.intValue();
+                            if (v <= 5 || v % 20 == 0)
+                                diag("adblock clips fetch"
+                                        + " observe result #" + v
+                                        + " A0Z="
+                                        + param.getResult()
+                                        + (param.hasThrowable()
+                                                ? " threw="
+                                                        + param.getThrowable()
+                                                : ""));
+                        } catch (Throwable ignored) {}
+                    }
+                });
+                hooked++;
+            }
+        } catch (Throwable t) {
+            diag("adblock clips fetcher seed failed: " + t);
+        }
+        diag("adblock clips seed installed hooks=" + hooked
+                + " observe-only");
+    }
+
+    // 1.6bug38 crash diag: bug37's IG crash left no stack
+    // anywhere Zen could send us. Chain-wrap the default
+    // uncaught-exception handler ONCE per IG process:
+    // write the stack to ZenInstagramDiag, then always
+    // call the previous handler (never swallow the crash,
+    // never throw from here). diag() forwards by broadcast
+    // to the module process; sendBroadcast hands the intent
+    // to system_server synchronously, so the lines survive
+    // the previous handler killing this process right after.
+    // InstagramDiag truncates each line at 2000 chars, so
+    // the stack is sent in <=1400-char chunks (cap ~11k,
+    // top frames + cause chain head; truncation is marked).
+    // Caveat: if IG later replaces the default handler
+    // without chaining to the previous one, this never
+    // fires -- absence of a crash line after a crash means
+    // exactly that, not "no crash".
+    private static final AtomicBoolean crashDiagInstalled =
+            new AtomicBoolean(false);
+    private static final AtomicBoolean crashDiagWriting =
+            new AtomicBoolean(false);
+
+    private static void installCrashDiag() {
+        try {
+            if (!crashDiagInstalled.compareAndSet(false, true))
+                return;
+            final Thread.UncaughtExceptionHandler prev =
+                    Thread.getDefaultUncaughtExceptionHandler();
+            Thread.setDefaultUncaughtExceptionHandler(
+                    new Thread.UncaughtExceptionHandler() {
+                        @Override
+                        public void uncaughtException(
+                                Thread thread, Throwable error) {
+                            try {
+                                writeCrashDiag(thread, error);
+                            } catch (Throwable ignored) {
+                            } finally {
+                                try {
+                                    if (prev != null)
+                                        prev.uncaughtException(
+                                                thread, error);
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                        }
+                    });
+            diag("crash diag installed prev="
+                    + (prev == null ? "null"
+                            : prev.getClass().getName()));
+        } catch (Throwable t) {
+            try {
+                diag("crash diag install failed: " + t);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static void writeCrashDiag(Thread thread,
+            Throwable error) {
+        // One crash report per process; a second crash while
+        // writing (or after) goes straight to prev handler.
+        if (!crashDiagWriting.compareAndSet(false, true))
+            return;
+        String stack;
+        try {
+            java.io.StringWriter sw = new java.io.StringWriter();
+            java.io.PrintWriter pw = new java.io.PrintWriter(sw);
+            if (error != null) error.printStackTrace(pw);
+            pw.flush();
+            stack = sw.toString();
+        } catch (Throwable t) {
+            stack = String.valueOf(error);
+        }
+        boolean truncated = stack.length() > 11200;
+        if (truncated) stack = stack.substring(0, 11200);
+        String head = "crash diag thread="
+                + (thread == null ? "?"
+                        : thread.getName())
+                + " error=" + error
+                + (truncated ? " stack-truncated" : "");
+        int chunk = 1400;
+        int parts = Math.max(1,
+                (stack.length() + chunk - 1) / chunk);
+        for (int i = 0; i < parts; i++) {
+            int from = i * chunk;
+            int to = Math.min(stack.length(), from + chunk);
+            diag(head + " part " + (i + 1) + "/" + parts
+                    + "\n" + stack.substring(from, to));
+        }
+    }
+
+    // Field identity of a tree-list call: String name arg or
+    // int hash arg, whichever the overload carries.
+    private static String pandoFieldArg(
+            XC_MethodHook.MethodHookParam param) {
+        try {
+            if (param.args != null) {
+                for (Object a : param.args) {
+                    if (a instanceof String) return (String) a;
+                    if (a instanceof Integer)
+                        return "#" + a;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return "?";
+    }
+
+    // Filtered copy in a type the caller can checkcast to.
+    // Declared return is Guava ImmutableList; an ArrayList
+    // there would ClassCastException in IG. Only when the
+    // original was not immutable is a plain ArrayList safe
+    // (and necessary when kept contains nulls, which Guava
+    // copyOf rejects). Null = could not copy; caller logs.
+    private static Object immutableCopy(Object res,
+            java.util.List<Object> kept) {
+        boolean keptHasNull = kept.contains(null);
+        if (!keptHasNull) {
+            try {
+                return res.getClass()
+                        .getMethod("copyOf",
+                                java.util.Collection.class)
+                        .invoke(null, kept);
+            } catch (Throwable ignored) {}
+            try {
+                Class<?> imm = Class.forName(
+                        "com.google.common.collect.ImmutableList",
+                        false, loader);
+                return imm.getMethod("copyOf",
+                        java.util.Collection.class)
+                        .invoke(null, kept);
+            } catch (Throwable ignored) {}
+        }
+        String resName = res.getClass().getName();
+        if (!resName.contains("ImmutableList")) {
+            return new ArrayList<Object>(kept);
+        }
+        return null;
+    }
+
+    // 1.6bug29: never synthetic-swipe while Zen is touching /
+    // just scrolled; our swipeUp dispatches on the root view
+    // directly and bypasses Activity, so this only sees real
+    // user touches.
+    private static volatile long lastUserTouchAt;
+    private static volatile long lastUserTouchUpAt;
+    private static volatile boolean userFingerDown;
+    // 1.6bug39: skip only when gesture ended + settled.
+    private static boolean userGestureSettled(long quietMs) {
+        long now = System.currentTimeMillis();
+        return !userFingerDown
+                && now - lastUserTouchUpAt >= quietMs
+                && now - lastUserTouchAt >= quietMs;
+    }
+
+    private static void installUserTouchGuard() {
+        try {
+            XposedHelpers.findAndHookMethod(Activity.class,
+                    "dispatchTouchEvent", android.view.MotionEvent.class,
+                    new XC_MethodHook() {
+                        @Override protected void beforeHookedMethod(
+                                MethodHookParam param) {
+                            try {
+                                android.view.MotionEvent ev =
+                                        (android.view.MotionEvent)
+                                                param.args[0];
+                                int a = ev.getActionMasked();
+                                if (a == android.view.MotionEvent.ACTION_DOWN) {
+                                    userFingerDown = true;
+                                    lastUserTouchAt =
+                                            System.currentTimeMillis();
+                                } else if (a == android.view.MotionEvent
+                                                .ACTION_MOVE) {
+                                    lastUserTouchAt =
+                                            System.currentTimeMillis();
+                                } else if (a == android.view.MotionEvent
+                                                .ACTION_UP
+                                        || a == android.view.MotionEvent
+                                                .ACTION_CANCEL) {
+                                    userFingerDown = false;
+                                    lastUserTouchUpAt =
+                                            System.currentTimeMillis();
+                                    lastUserTouchAt = lastUserTouchUpAt;
+                                }
+                            } catch (Throwable ignored) {}
+                        }
+                    });
+        } catch (Throwable t) {
+            diag("user touch guard failed: " + t);
+        }
     }
 
     private static synchronized void startDiscovery() {
@@ -297,8 +1267,90 @@ public class InstagramHook {
         }, "zen-ig-discovery").start();
     }
 
+    // 1.6bug11: dex scan of 36 dex takes ~14s; diag 19:44 menu
+    // opened at +13s, hooks installed after feed bind, so no
+    // tree read ever fired and candidates stayed 0. Fast path:
+    // seed class name verified from the 459.0.0.47.68 package
+    // (X.09am) + on-disk cache of the last scan result, keyed
+    // by IG versionCode. Hooks install in ms; full scan only
+    // when seed/cache miss (new IG version).
+    private static boolean tryFastDiscovery() {
+        String[] seeds = {"X.09am"};
+        java.util.List<String> names = new ArrayList<String>();
+        Context ctx = appContext();
+        long vc = -1;
+        try {
+            if (ctx != null) {
+                vc = ctx.getPackageManager()
+                        .getPackageInfo(IG_PKG, 0).versionCode;
+                File f = new File(ctx.getFilesDir(),
+                        "zen_ig_discovery.txt");
+                if (f.exists()) {
+                    java.io.BufferedReader br =
+                            new java.io.BufferedReader(
+                                    new java.io.FileReader(f));
+                    String l1 = br.readLine();
+                    String l2 = br.readLine();
+                    br.close();
+                    if (l1 != null && l2 != null
+                            && Long.parseLong(l1.trim()) == vc) {
+                        names.add(l2.trim());
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        for (String s : seeds) names.add(s);
+        for (String name : names) {
+            try {
+                Class<?> c = Class.forName(name, false, loader);
+                int intAccessors = 0;
+                for (Method m : c.getMethods()) {
+                    if (!Modifier.isStatic(m.getModifiers())
+                            && m.getParameterTypes().length == 1
+                            && m.getParameterTypes()[0] == int.class) {
+                        intAccessors++;
+                    }
+                }
+                if (intAccessors < 5) continue;
+                mediaClass = c;
+                diag("discovery fast path mediaClass=" + name
+                        + " intAccessors=" + intAccessors
+                        + " igVersionCode=" + vc);
+                ThreadsDexScan.Result empty =
+                        new ThreadsDexScan.Result();
+                installCaptureLayers(empty);
+                writeDiscoveryCache(name);
+                // 1.6bug14: copy hook seed must install on the
+                // fast path too; on seed miss fall through to
+                // the full dex scan for copy candidates.
+                if (installCopyHookSeed()) return true;
+                diag("copy hook seed miss, falling back to dex scan");
+                return false;
+            } catch (Throwable ignored) {}
+        }
+        return false;
+    }
+
+    private static void writeDiscoveryCache(String mediaClassName) {
+        try {
+            Context ctx = appContext();
+            if (ctx == null || mediaClassName == null) return;
+            long vc = ctx.getPackageManager()
+                    .getPackageInfo(IG_PKG, 0).versionCode;
+            File f = new File(ctx.getFilesDir(),
+                    "zen_ig_discovery.txt");
+            FileOutputStream os = new FileOutputStream(f);
+            os.write((vc + "\n" + mediaClassName + "\n")
+                    .getBytes("UTF-8"));
+            os.close();
+        } catch (Throwable ignored) {}
+    }
+
     private static void discover() throws Exception {
-        mediaClass = Class.forName(MEDIA_CLASS, false, loader);
+        if (tryFastDiscovery()) return;
+        // 459: Media class obfuscated (generic Pando tree, as in
+        // Threads 459). Scan first; never let the old class name
+        // kill discovery. Media class comes from scan shapes.
         List<String> paths = new ArrayList<String>();
         Context ctx = appContext();
         if (ctx != null) {
@@ -314,31 +1366,72 @@ public class InstagramHook {
                 + " carousel=" + r.mediaCarouselMethod
                 + " dash=" + r.mediaDashMethod
                 + " mediaId=" + r.mediaIdMethod
+                + " mediaClass=" + r.mediaClassName
+                + " igCopy=" + r.igCopyCandidates.size()
                 + (r.error != null ? " err=" + r.error : ""));
+        try {
+            mediaClass = Class.forName(MEDIA_CLASS, false, loader);
+        } catch (Throwable t) {
+            if (r.mediaClassName != null) {
+                mediaClass = Class.forName(r.mediaClassName, false, loader);
+                diag("media class generic tree: " + r.mediaClassName);
+            } else {
+                diag("media class not found old or scanned: " + t);
+            }
+        }
+        if (mediaClass == null) {
+            diag("copy hook not installed: no media class");
+            if (CAPTURE_LAYERS_ENABLED) try { hookNetwork(); } catch (Throwable t) {
+                diag("capture network layer failed: " + t);
+            }
+            return;
+        }
+        if (!copyHookInstalled && !installCopyHookSeed()) {
+            installCopyHookFromScan(r);
+        }
         if (r.mediaVideoVersionsMethod != null) {
-            videoVersionsMethod = mediaClass.getDeclaredMethod(r.mediaVideoVersionsMethod);
-            videoVersionsMethod.setAccessible(true);
+            try {
+                videoVersionsMethod = mediaClass.getDeclaredMethod(r.mediaVideoVersionsMethod);
+                videoVersionsMethod.setAccessible(true);
+            } catch (Throwable t) { diag("accessor videoVersionsMethod absent: " + t); }
         }
         if (r.mediaCarouselMethod != null) {
-            carouselMethod = mediaClass.getDeclaredMethod(r.mediaCarouselMethod);
-            carouselMethod.setAccessible(true);
+            try {
+                carouselMethod = mediaClass.getDeclaredMethod(r.mediaCarouselMethod);
+                carouselMethod.setAccessible(true);
+            } catch (Throwable t) { diag("accessor carouselMethod absent: " + t); }
         }
         if (r.mediaDashMethod != null) {
-            dashMethod = mediaClass.getDeclaredMethod(r.mediaDashMethod);
-            dashMethod.setAccessible(true);
+            try {
+                dashMethod = mediaClass.getDeclaredMethod(r.mediaDashMethod);
+                dashMethod.setAccessible(true);
+            } catch (Throwable t) { diag("accessor dashMethod absent: " + t); }
         }
         if (r.mediaIdMethod != null) {
-            mediaIdMethod = mediaClass.getDeclaredMethod(r.mediaIdMethod);
-            mediaIdMethod.setAccessible(true);
+            try {
+                mediaIdMethod = mediaClass.getDeclaredMethod(r.mediaIdMethod);
+                mediaIdMethod.setAccessible(true);
+            } catch (Throwable t) { diag("accessor mediaIdMethod absent: " + t); }
         }
         installCaptureLayers(r);
+        writeDiscoveryCache(mediaClass.getName());
         diag("adblock boundary disabled test36 promo-fix");
     }
 
 
     // ---- test5 multi-layer capture (auto-adapt, fail-open) ----
-    private static void installCaptureLayers(ThreadsDexScan.Result r) {
+    private static synchronized void installCaptureLayers(ThreadsDexScan.Result r) {
+        if (!CAPTURE_LAYERS_ENABLED) {
+            if (!captureInstalled) {
+                captureInstalled = true;
+                diag("capture layers disabled (diag-only, no consumer)");
+            }
+            return;
+        }
+        if (captureInstalled) return;
+        captureInstalled = true;
         try { hookAllMediaAccessors(); } catch (Throwable t) { diag("capture accessor layer failed: " + t); }
+        try { hookGenericTreeAccess(); } catch (Throwable t) { diag("capture tree layer failed: " + t); }
         try { hookMediaConstructors(); } catch (Throwable t) { diag("capture ctor layer failed: " + t); }
         try { installSaveCandidates(r); } catch (Throwable t) { diag("capture save-repo layer failed: " + t); }
         try { hookNetwork(); } catch (Throwable t) { diag("capture network layer failed: " + t); }
@@ -355,7 +1448,7 @@ public class InstagramHook {
 
     private static void recordCaptureHistory(Object media, String layer,
             List<String> urls, String dash) {
-        if (media == null) return;
+        if (media == null || Boolean.TRUE.equals(suppressCapture.get())) return;
         boolean hasUrls = urls != null && !urls.isEmpty();
         if (!hasUrls && dash == null) return;
         CaptureEntry e = new CaptureEntry();
@@ -380,6 +1473,12 @@ public class InstagramHook {
 
     private static final ThreadLocal<Boolean> inFeedRecord =
             new ThreadLocal<Boolean>();
+    // 1.6bug12: suppress capture recording while we probe
+    // candidates for net-url matching (probing reads tree
+    // fields, which would otherwise re-record candidates and
+    // churn history order during binding).
+    private static final ThreadLocal<Boolean> suppressCapture =
+            new ThreadLocal<Boolean>();
     // test28: cheap home-feed capture. Feed bind/playback calls
     // id/carousel accessors even when dash/video_versions never
     // fire, so remember the media candidate itself (reference +
@@ -387,7 +1486,7 @@ public class InstagramHook {
     // its source is probed once at freeze/click time.
     private static void recordFeedMediaCandidate(Object media,
             String layer, String knownId) {
-        if (media == null) return;
+        if (media == null || Boolean.TRUE.equals(suppressCapture.get())) return;
         try {
             String id = knownId;
             if (id == null && !Boolean.TRUE.equals(inFeedRecord.get())) {
@@ -540,6 +1639,94 @@ public class InstagramHook {
         diag("capture accessor hooks installed=" + installed);
     }
 
+    // 459 generic Pando tree: fields read via (int hash) methods.
+    // Hook those on Media, react only to our field hashes, so the
+    // scroll path pays one int compare per tree read.
+    private static void hookGenericTreeAccess() {
+        if (videoVersionsMethod != null) return; // named accessors exist
+        final int hVv = "video_versions".hashCode();
+        final int hCar = "carousel_media".hashCode();
+        final int hDash = "video_dash_manifest".hashCode();
+        final int hId = "id".hashCode();
+        int installed = 0;
+        for (Method m : mediaClass.getMethods()) {
+            // 1.6bug9: IG 459 tree accessors are ALL synthetic
+            // (Ci0/CiC/BOA...), only BuA is not; excluding
+            // synthetic hooked 1 method the app never calls,
+            // so captures stayed 0 (diag 19:37). Hook every
+            // (int) accessor regardless of return type.
+            if (Modifier.isStatic(m.getModifiers())) continue;
+            if (m.getParameterTypes().length != 1
+                    || m.getParameterTypes()[0] != int.class) continue;
+            try {
+                XposedBridge.hookAllMethods(mediaClass, m.getName(), new XC_MethodHook() {
+                    @Override protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            if (param.args == null || param.args.length != 1
+                                    || !(param.args[0] instanceof Integer)) return;
+                            int h = ((Integer) param.args[0]).intValue();
+                            if (h != hVv && h != hCar && h != hDash && h != hId) {
+                                // 1.6bug8 direct save (Zen): feed bind
+                                // reads caption/user/image fields long
+                                // before playback, so ANY tree read
+                                // marks this media as on-screen.
+                                // Throttled to media changes; identity
+                                // compare only on the scroll path.
+                                if (!Boolean.TRUE.equals(inFeedRecord.get())
+                                        && param.thisObject != lastBroadMedia) {
+                                    lastBroadMedia = param.thisObject;
+                                    recordFeedMediaCandidate(
+                                            param.thisObject, "tree:any", null);
+                                    lastMedia = param.thisObject;
+                                    lastCaptureAt = System.currentTimeMillis();
+                                }
+                                return;
+                            }
+                            anyAccessorCalls++;
+                            Object res = param.getResult();
+                            if (h == hVv) {
+                                vvCalls++;
+                                List<String> urls = res instanceof List
+                                        ? urlsFromVersions(res) : null;
+                                recordMedia(param.thisObject, "tree:video_versions", urls);
+                            } else if (h == hDash) {
+                                dashCalls++;
+                                if (res instanceof String
+                                        && ((String) res).contains("<MPD")) {
+                                    lastDashManifest = (String) res;
+                                    lastDashMedia = param.thisObject;
+                                    lastDashAt = System.currentTimeMillis();
+                                    recordCaptureHistory(param.thisObject,
+                                            "tree:dash",
+                                            lastUrlsMedia == param.thisObject
+                                                    ? lastUrls : null,
+                                            (String) res);
+                                    recordFeedMediaCandidate(param.thisObject,
+                                            "tree:dash", null);
+                                }
+                            } else if (h == hId) {
+                                idCalls++;
+                                recordFeedMediaCandidate(param.thisObject,
+                                        "tree:id",
+                                        res instanceof String ? (String) res : null);
+                                lastMedia = param.thisObject;
+                                lastCaptureAt = System.currentTimeMillis();
+                            } else {
+                                carouselCalls++;
+                                recordFeedMediaCandidate(param.thisObject,
+                                        "tree:carousel", null);
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                });
+                installed++;
+            } catch (Throwable t) {
+                diag("tree hook failed " + m.getName() + ": " + t);
+            }
+        }
+        diag("capture tree hooks installed=" + installed);
+    }
+
     private static void hookMediaConstructors() {
         java.util.Set<XC_MethodHook.Unhook> hooks = XposedBridge.hookAllConstructors(mediaClass,
                 new XC_MethodHook() {
@@ -547,6 +1734,12 @@ public class InstagramHook {
                         ctorCalls++;
                         lastCtorMedia = param.thisObject;
                         lastCtorAt = System.currentTimeMillis();
+                        // 1.6bug9: ctor fired (20 in diag) but
+                        // never recorded a candidate; fields may
+                        // be empty at ctor time, id probed later
+                        // at freeze via extractSource/mediaId.
+                        recordFeedMediaCandidate(param.thisObject,
+                                "ctor", null);
                         if (ctorCalls <= 3) diag("media ctor #" + ctorCalls);
                     }
                 });
@@ -612,13 +1805,29 @@ public class InstagramHook {
 
     private static void recordNetUrl(String url, String layer) {
         if (url == null) return;
-        String low = url.toLowerCase(Locale.US);
-        boolean cdn = low.contains("cdninstagram") || low.contains("fbcdn");
-        if (!low.contains(".mp4") && !(cdn && low.contains("video"))) return;
+        // 1.6bug16: URL-ctor hook fires for every URL IG builds
+        // (1000+ in diag, range requests + preloads); cheap
+        // substring gate first, no toLowerCase allocation, and
+        // dedupe the same URL inside 1s (net-match only needs
+        // repeat hits over time, not every range request).
+        if (!url.contains(".mp4")
+                && !url.contains("cdninstagram")
+                && !url.contains("fbcdn")) return;
+        long nowMs = System.currentTimeMillis();
+        if (url.equals(lastNetUrl) && nowMs - lastNetAt < 1000) return;
         netCalls++;
         lastNetUrl = url;
-        lastNetAt = System.currentTimeMillis();
-        if (netCalls <= 5 || netCalls % 500 == 0) {
+        lastNetAt = nowMs;
+        synchronized (netUrlHistory) {
+            netUrlHistory.add(new Object[]{url,
+                    Long.valueOf(lastNetAt)});
+            // Cap 1024, bulk-prune half when full (remove(0) in
+            // a loop on an 8192 list was O(n) per call).
+            if (netUrlHistory.size() > 1024) {
+                netUrlHistory.subList(0, 512).clear();
+            }
+        }
+        if (netCalls <= 3 || netCalls % 1000 == 0) {
             int q = url.indexOf('?');
             diag("net capture #" + netCalls + " layer=" + layer + " "
                     + (q > 0 ? url.substring(0, q) : url));
@@ -683,23 +1892,97 @@ public class InstagramHook {
     private static int adLabelKind(CharSequence text) {
         if (text == null) return 0;
         int len = text.length();
-        if (len == 0 || len > 24) return 0;
+        // 1.6bug31: prefix labels carry a username
+        // ("Paid partnership with @x") and exceed 24 chars;
+        // contains-checks below stay length-gated instead.
+        if (len == 0 || len > 40) return 0;
         String t = text.toString().trim();
         if (t.isEmpty()) return 0;
-        if (t.contains("赞助内容") || t.contains("赞助")
-                || t.contains("广告")
-                || t.equalsIgnoreCase("Sponsored")
-                || t.toLowerCase(Locale.US).startsWith("sponsored")) return 1;
+        // 1.6bug27 audit vs IG 459 dex: zh ad labels/CTAs are
+        // server-localized (no zh strings in dex/resources);
+        // dex carries CTA enums SHOP_NOW/BOOK_NOW/SIGN_UP/
+        // SEND_MESSAGE/CALL_NOW/GET_OFFER/APPLY_NOW/WATCH_MORE/
+        // PLAY_GAME/GET_STARTED/CONTACT_US/ORDER_NOW/LISTEN_NOW/
+        // VIEW_SHOP/WHATSAPP_MESSAGE/REQUEST_TIME/GET_QUOTE/
+        // USE_APP/WATCH_VIDEO/OPEN_LINK/VISIT_PROFILE/BUY_NOW/
+        // DONATE_NOW/SEE_MENU/GET_DIRECTIONS/TRY_NOW/
+        // CLAIM_OFFER/REGISTER_NOW/PAID_PARTNERSHIP. Distinctive
+        // exact CTAs only; generic 注册/预约/订阅/关注/下载/
+        // Subscribe/Follow/Save/Message stay out (normal posts).
+        if ((len <= 24 && (t.contains("赞助内容")
+                        || t.contains("赞助")))
+                // 1.6bug22 Reels bottom-right label ellipsized
+                // to 赞… on screen (EFC ad, diag 21:05 no hit).
+                || t.startsWith("赞…") || t.startsWith("赞...")
+                // 1.6bug21 Reels ad label is exact 广告;
+                // contains would false-positive short captions.
+                || t.equals("广告") || t.equals("广告内容")
+                || t.startsWith("广告内容 ·")
+                || t.startsWith("广告 ·") || t.startsWith("广告·")
+                || (len <= 24 && t.contains("付费合作"))
+                || t.equals("Ad") || t.startsWith("Ad ·")
+                || t.startsWith("Ad·")
+                || t.regionMatches(true, 0, "Sponsored", 0, 9)
+                || t.regionMatches(true, 0, "Paid partnership", 0, 16)
+                || t.regionMatches(true, 0, "In paid partnership", 0, 19))
+            return 1;
         if (t.equals("获取应用") || t.equals("立即安装")
+                || t.equals("安装应用") || t.equals("使用应用")
                 || t.equals("立即下载") || t.equals("立即购买")
                 || t.equals("了解详情")
                 || t.equals("详细了解")
                 || t.equals("了解更多")
+                || t.equals("立即注册") || t.equals("立即预约")
+                || t.equals("立即购物") || t.equals("现在购买")
+                || t.equals("立即预订") || t.equals("致电我们")
+                || t.equals("立即致电")
+                || t.equals("发送WhatsApp消息")
+                || t.equals("发送消息") || t.equals("拨打电话")
+                || t.equals("立即拨打") || t.equals("查看店铺")
+                || t.equals("获取优惠") || t.equals("领取优惠")
+                || t.equals("立即申请") || t.equals("观看更多")
+                || t.equals("立即观看") || t.equals("玩游戏")
+                || t.equals("播放游戏") || t.equals("立即订购")
+                || t.equals("立即下单") || t.equals("立即开始")
+                || t.equals("立即开始吧") || t.equals("联系我们")
+                || t.equals("获取报价") || t.equals("立即试用")
+                || t.equals("查看菜单") || t.equals("获取路线")
+                || t.equals("打开链接")
+                || t.equals("发送 WhatsApp 消息")
                 || t.equalsIgnoreCase("Install now")
                 || t.equalsIgnoreCase("Get app")
                 || t.equalsIgnoreCase("Shop now")
-                || t.equalsIgnoreCase("Learn more")) return 2;
-        if (t.equals("为你精选")) return 3;
+                || t.equalsIgnoreCase("Learn more")
+                || t.equalsIgnoreCase("Sign up")
+                || t.equalsIgnoreCase("Book now")
+                || t.equalsIgnoreCase("Send message")
+                || t.equalsIgnoreCase("Call now")
+                || t.equalsIgnoreCase("Get offer")
+                || t.equalsIgnoreCase("Apply now")
+                || t.equalsIgnoreCase("Watch more")
+                || t.equalsIgnoreCase("Play game")
+                || t.equalsIgnoreCase("Get started")
+                || t.equalsIgnoreCase("Contact us")
+                || t.equalsIgnoreCase("Order now")
+                || t.equalsIgnoreCase("Listen now")
+                || t.equalsIgnoreCase("View shop")
+                || t.equalsIgnoreCase("Send WhatsApp message")
+                || t.equalsIgnoreCase("Request time")
+                || t.equalsIgnoreCase("Get quote")
+                || t.equalsIgnoreCase("Use app")
+                || t.equalsIgnoreCase("Watch video")
+                || t.equalsIgnoreCase("Open link")
+                || t.equalsIgnoreCase("Visit profile")
+                || t.equalsIgnoreCase("Buy now")
+                || t.equalsIgnoreCase("Donate now")
+                || t.equalsIgnoreCase("See menu")
+                || t.equalsIgnoreCase("Get directions")
+                || t.equalsIgnoreCase("Try now")
+                || t.equalsIgnoreCase("Claim offer")
+                || t.equalsIgnoreCase("Register now")) return 2;
+        if (t.equals("为你精选")
+                || t.equalsIgnoreCase("Suggested for you")
+                || t.equalsIgnoreCase("Suggested")) return 3;
         return 0;
     }
 
@@ -707,8 +1990,67 @@ public class InstagramHook {
         return adLabelKind(text) != 0;
     }
 
+    // Kind-1 sponsored, or a CTA that only appears on ads.
+    private static boolean isStrongAdLabel(String t) {
+        int kind = adLabelKind(t);
+        if (kind == 1) return true;
+        if (kind != 2) return false;
+        // 1.6bug32: weak CTAs also sit on normal business /
+        // profile posts (message/call/menu/shop/link), so a
+        // weak CTA alone must never hide or skip content;
+        // every entry point gates on this (collapseForLabel,
+        // setText alpha-hide, preload watch, fullscreen skip).
+        return !("发送消息".equals(t) || "了解更多".equals(t)
+                || "联系我们".equals(t) || "查看菜单".equals(t)
+                || "查看店铺".equals(t) || "使用应用".equals(t)
+                || "拨打电话".equals(t) || "打开链接".equals(t)
+                || "Send message".equalsIgnoreCase(t)
+                || "Learn more".equalsIgnoreCase(t)
+                || "Contact us".equalsIgnoreCase(t)
+                || "See menu".equalsIgnoreCase(t)
+                || "View shop".equalsIgnoreCase(t)
+                || "Use app".equalsIgnoreCase(t)
+                || "Call now".equalsIgnoreCase(t)
+                || "Open link".equalsIgnoreCase(t)
+                || "Visit profile".equalsIgnoreCase(t));
+    }
+
+    // 1.6bug24: Litho/custom label views may expose getText()
+    // without being a TextView. Cached reflection, shared by
+    // anyViewLabel (discovery) and adLabelString (re-check in
+    // collapseForLabel); before this, a label found only via
+    // reflection was rejected by collapseForLabel as "rebound".
+    // getTextMethods is declared further down; static fields are
+    // initialized before any method runs, so order is harmless.
+    private static final Object NO_GET_TEXT = new Object();
+
+    private static String reflectedGetTextLabel(View v) {
+        try {
+            Class<?> c = v.getClass();
+            Object cached = getTextMethods.get(c);
+            java.lang.reflect.Method m;
+            if (cached != null) {
+                m = cached == NO_GET_TEXT ? null
+                        : (java.lang.reflect.Method) cached;
+            } else {
+                try { m = c.getMethod("getText"); }
+                catch (Throwable t) { m = null; }
+                if (m != null && !CharSequence.class.isAssignableFrom(m.getReturnType())) m = null;
+                getTextMethods.putIfAbsent(c,
+                        m == null ? NO_GET_TEXT : (Object) m);
+            }
+            if (m != null) {
+                Object t = m.invoke(v);
+                if (t instanceof CharSequence && adLabelKind((CharSequence) t) != 0)
+                    return t.toString().trim();
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
     // Current ad-label string of a view: TextView text first, then
-    // contentDescription (any view). Returns null if neither matches.
+    // contentDescription (any view), then reflective getText().
+    // Returns null if none matches.
     private static String adLabelString(View v) {
         try {
             if (v instanceof TextView) {
@@ -718,7 +2060,7 @@ public class InstagramHook {
             CharSequence cd = v.getContentDescription();
             if (adLabelKind(cd) != 0) return cd.toString().trim();
         } catch (Throwable ignored) {}
-        return null;
+        return reflectedGetTextLabel(v);
     }
 
     // test28 anti-flash: a collapsed sponsored row is restored
@@ -927,7 +2269,10 @@ public class InstagramHook {
         while (!stack.isEmpty() && budget-- > 0) {
             View v = stack.pop();
             String label = sponsoredSweepLabel(v);
-            if (label != null) { foundLabel = v; foundText = label; break; }
+            if (label != null && !(adLabelKind(label) == 2
+                    && !isStrongAdLabel(label))) {
+                foundLabel = v; foundText = label; break;
+            }
             if (v instanceof ViewGroup) {
                 ViewGroup g = (ViewGroup) v;
                 for (int i = g.getChildCount() - 1; i >= 0; i--) {
@@ -969,7 +2314,7 @@ public class InstagramHook {
                 try {
                     if (itemView.getHeight() > 0
                             && (!isHeaderLikeRow(itemView)
-                                || subtreeHasAdKind(itemView, 2))
+                                || subtreeHasStrongCta(itemView))
                             && !isStoryRow(itemView)
                             && collapseRow(itemView)) {
                         diag("adblock bind body prehide pos=" + position);
@@ -994,7 +2339,7 @@ public class InstagramHook {
                                         } catch (Throwable ignored) {}
                                         try {
                                             if ((!isHeaderLikeRow(itemView)
-                                                    || subtreeHasAdKind(itemView, 2))
+                                                    || subtreeHasStrongCta(itemView))
                                                     && !isStoryRow(itemView)) {
                                                 if (collapseRow(itemView)) {
                                                     diag("adblock bind body hide pos="
@@ -1126,9 +2471,15 @@ public class InstagramHook {
             row.setPadding(st.padLeft, st.padTop,
                     st.padRight, st.padBottom);
             row.setVisibility(st.visibility);
+            synchronized (adPageHiddenAlpha) {
+                adPageHiddenAlpha.remove(row);
+            }
             try { row.setAlpha(st.alpha); } catch (Throwable ignored) {}
             anyRestored = true;
         }
+        // 1.6bug32: container itself may be alpha-hidden
+        // without being one of the collapsed rows.
+        restoreAdPageAlpha(container);
         if (!anyRestored) return;
         if (container.getParent() instanceof View) {
             ((View) container.getParent()).requestLayout();
@@ -1142,8 +2493,27 @@ public class InstagramHook {
     }
 
     private static void onLabelText(final TextView label, CharSequence text) {
+        // 1.6bug32: weak CTA alone is not ad proof (normal
+        // business posts carry 发送消息/了解更多/...). Do not
+        // alpha-hide or collapse for it; a real ad in the
+        // same post still triggers via its sponsored label
+        // or a strong CTA.
+        if (adLabelKind(text) == 2
+                && !isStrongAdLabel(text.toString().trim())) {
+            return;
+        }
         if (isSponsoredLabel(text)) {
             final String labelText = text.toString().trim();
+            // 1.6bug28: hide synchronously at bind/setText,
+            // before next frame, not after post queue.
+            // 1.6bug31: kind-3 Suggested is a normal page
+            // header in Reels; never alpha-hide for it.
+            try {
+                if (adLabelKind(text) <= 2) {
+                    View c = findPostContainer(label);
+                    if (c != null && c.getHeight() > 800) hideAdPage(c);
+                }
+            } catch (Throwable ignored) {}
             label.post(new Runnable() {
                 @Override public void run() {
                     try { collapseForLabel(label, labelText, 0, "setText"); }
@@ -1165,7 +2535,17 @@ public class InstagramHook {
         label.post(new Runnable() {
             @Override public void run() {
                 try {
-                    if (isNormalHeaderLabel(label)) restoreForLabel(label);
+                    if (isNormalHeaderLabel(label)) {
+                        restoreForLabel(label);
+                        // 1.6bug32: alpha-hidden but never
+                        // collapsed container (skip pending /
+                        // collapse failed) must not stay blank
+                        // once the label proves normal recycling.
+                        try {
+                            View c = findPostContainer(label);
+                            if (c != null) restoreAdPageAlpha(c);
+                        } catch (Throwable ignored) {}
+                    }
                 } catch (Throwable ignored) {}
             }
         });
@@ -1215,6 +2595,441 @@ public class InstagramHook {
         } catch (Throwable ignored) { return false; }
     }
 
+    // 1.6bug24: Reels ViewPager2 preloads the previous/next
+    // page as VISIBLE RecyclerView children offset by a full
+    // page (top ~= +/-rvH). Height alone cannot tell the
+    // current page from a preloaded one; acting on a preloaded
+    // ad page would smoothScrollBy a full page and throw the
+    // current normal video away onto the ad. A page counts as
+    // current only when it is roughly aligned with the
+    // viewport and overlaps it by more than half.
+    // 1.6bug26: Zen wants the ad never seen at all. The
+    // moment a preloaded page is identified as an ad, hide
+    // it (alpha 0) while it is still off-screen, then poll
+    // at frame cadence and skip on the first pixel of
+    // overlap (>0, was >35% in 1.6bug25). Alpha is restored
+    // once the page is fully past / recycled so a reused
+    // container never stays blank for a normal post. Never
+    // scroll while the ad is fully off-screen: that would
+    // throw the current normal page away.
+    private static final java.util.WeakHashMap<View, Boolean>
+            preloadWatching = new java.util.WeakHashMap<View, Boolean>();
+    private static final java.util.WeakHashMap<View, Float>
+            adPageHiddenAlpha = new java.util.WeakHashMap<View, Float>();
+    private static final java.util.WeakHashMap<View, Long>
+            adPageHideGen = new java.util.WeakHashMap<View, Long>();
+    private static final java.util.concurrent.atomic.AtomicLong
+            adHideGenSeq = new java.util.concurrent.atomic.AtomicLong();
+
+    // 1.6bug32: alpha-hide watchdog. Every legitimate hide
+    // resolves well inside 16s (preload watch ~14s, skip
+    // restore ~8s, grid 1.6s); if a restore path is lost
+    // (detached view queueing postDelayed, collapse never
+    // landing, container recycled), alpha must not stick
+    // on a normal post forever. Scheduled once per hide
+    // episode on the main handler, not on the view, so
+    // detachment cannot queue it away.
+    private static final Handler MAIN_HANDLER =
+            new Handler(Looper.getMainLooper());
+
+    private static void hideAdPage(final View container) {
+        boolean newly;
+        final long gen;
+        synchronized (adPageHiddenAlpha) {
+            newly = !adPageHiddenAlpha.containsKey(container);
+            if (newly) {
+                adPageHiddenAlpha.put(container,
+                        container.getAlpha());
+                gen = adHideGenSeq.incrementAndGet();
+                adPageHideGen.put(container, gen);
+            } else {
+                Long g = adPageHideGen.get(container);
+                gen = g == null ? -1 : g;
+            }
+        }
+        try { container.setAlpha(0f); } catch (Throwable ignored) {}
+        if (newly) {
+            MAIN_HANDLER.postDelayed(new Runnable() {
+                @Override public void run() {
+                    boolean still;
+                    synchronized (adPageHiddenAlpha) {
+                        Long g = adPageHideGen.get(container);
+                        still = adPageHiddenAlpha
+                                .containsKey(container)
+                                && g != null && g == gen;
+                    }
+                    if (still) {
+                        diag("adblock alpha watchdog restore"
+                                + " container="
+                                + container.getClass().getName());
+                        restoreAdPageAlpha(container);
+                    }
+                }
+            }, 16000);
+        }
+    }
+
+    private static void restoreAdPageAlpha(View container) {
+        Float prev;
+        synchronized (adPageHiddenAlpha) {
+            prev = adPageHiddenAlpha.remove(container);
+            adPageHideGen.remove(container);
+        }
+        if (prev != null) {
+            try { container.setAlpha(prev); } catch (Throwable ignored) {}
+        }
+    }
+
+    // 1.6bug27: a watched/hidden container can be recycled
+    // to a normal post while alpha=0 (watch lives ~14s).
+    // Re-check an ad label still exists in its subtree before
+    // hiding/skipping/retrying, else a normal video is
+    // blanked and skipped. One-off capped scan, not per frame.
+    private static boolean subtreeHasAnyAdLabel(View root) {
+        try {
+            java.util.ArrayDeque<View> stack =
+                    new java.util.ArrayDeque<View>();
+            stack.push(root);
+            int budget = 2500;
+            while (!stack.isEmpty() && budget-- > 0) {
+                View v = stack.pop();
+                String l = anyViewLabel(v);
+                // 1.6bug31: Suggested (kind 3) and generic
+                // CTAs (发送消息/了解更多) occur on normal
+                // pages; counting them kept a recycled
+                // normal page alpha-0 and got it skipped.
+                if (l != null && isStrongAdLabel(l)) return true;
+                if (v instanceof ViewGroup) {
+                    ViewGroup g = (ViewGroup) v;
+                    for (int i = g.getChildCount() - 1; i >= 0; i--)
+                        stack.push(g.getChildAt(i));
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    // Restore only once the page no longer overlaps the
+    // viewport; if the skip did not take, stay hidden and
+    // retry instead of flashing the ad.
+    // forward=true: land on page after the ad (dy=bottom,
+    // exact even when top already negative mid-scroll).
+    // forward=false: land on page before it (dy=top-rvH).
+    // 1.6bug26 chose by top sign at retry time, so a forward
+    // skip whose top had gone negative retried BACKWARD.
+    // 1.6bug39: jump with the pager's own API. Synthetic
+    // swipe never moved the pager (diag 18:08 labelTop
+    // frozen through 4 swipes) and smoothScrollBy snaps
+    // back. scrollToPosition(pos+-1) is instant, snap-
+    // aligned, cannot bounce. ViewPager2 ancestor first.
+    private static int childAdapterPos(ViewGroup rv, View child) {
+        try {
+            Object r = rv.getClass().getMethod(
+                    "getChildAdapterPosition", View.class)
+                    .invoke(rv, child);
+            if (r instanceof Integer && (Integer) r >= 0)
+                return (Integer) r;
+        } catch (Throwable ignored) {}
+        try {
+            Object r = rv.getClass().getMethod(
+                    "getChildLayoutPosition", View.class)
+                    .invoke(rv, child);
+            if (r instanceof Integer) return (Integer) r;
+        } catch (Throwable ignored) {}
+        return -1;
+    }
+
+    private static View currentRvChild(ViewGroup rv) {
+        View best = null;
+        int bestAbs = Integer.MAX_VALUE;
+        for (int i = 0; i < rv.getChildCount(); i++) {
+            View c = rv.getChildAt(i);
+            if (c == null || c.getHeight() < rv.getHeight() * 0.5f)
+                continue;
+            int a = Math.abs(c.getTop());
+            if (a < bestAbs) { bestAbs = a; best = c; }
+        }
+        return best;
+    }
+
+    private static boolean jumpPagerPast(ViewGroup rv, View adChild,
+            boolean forward, String why) {
+        try {
+            View child = adChild != null
+                    && adChild.getParent() == rv
+                    ? adChild : currentRvChild(rv);
+            if (child == null) {
+                diag("adblock pager jump no-child " + why);
+                return false;
+            }
+            int pos = childAdapterPos(rv, child);
+            if (pos < 0) {
+                // 1.6bug41: Litho page child is not a holder
+                // itemView, getChildAdapterPosition=-1 (diag
+                // 18:45 no-pos, ad stayed). Position is not
+                // needed to leave the page: scroll exact
+                // page dy, snap aligns. Never early-return.
+                int dy = forward ? child.getBottom()
+                        : child.getTop() - rv.getHeight();
+                if (dy == 0) dy = forward ? rv.getHeight()
+                        : -rv.getHeight();
+                try {
+                    rv.getClass().getMethod("smoothScrollBy",
+                            int.class, int.class)
+                            .invoke(rv, 0, dy);
+                    diag("adblock pager jump via=smooth-nopos dy="
+                            + dy + " " + why);
+                    return true;
+                } catch (Throwable t) {
+                    try {
+                        rv.getClass().getMethod("scrollBy",
+                                int.class, int.class)
+                                .invoke(rv, 0, dy);
+                        diag("adblock pager jump via=scrollBy-nopos dy="
+                                + dy + " " + why);
+                        return true;
+                    } catch (Throwable t2) {
+                        diag("adblock pager jump no-pos fail "
+                                + why + " err=" + t2);
+                        return false;
+                    }
+                }
+            }
+            int target = forward ? pos + 1 : pos - 1;
+            if (target < 0) return false;
+            // ViewPager2 ancestor: setCurrentItem instant.
+            View cur = rv;
+            while (cur.getParent() instanceof View) {
+                cur = (View) cur.getParent();
+                if (cur.getClass().getName().contains("ViewPager2")) {
+                    try {
+                        cur.getClass().getMethod("setCurrentItem",
+                                int.class, boolean.class)
+                                .invoke(cur, target, false);
+                        diag("adblock pager jump via=viewpager2 pos="
+                                + pos + "->" + target + " " + why);
+                        return true;
+                    } catch (Throwable ignored) {}
+                    break;
+                }
+            }
+            try {
+                rv.getClass().getMethod("scrollToPosition",
+                        int.class).invoke(rv, target);
+                diag("adblock pager jump via=scrollToPosition pos="
+                        + pos + "->" + target + " " + why);
+                // 1.6bug40: scrollToPosition alone did not move
+                // Reels pager (diag childTop frozen, no jump
+                // line ever). Also smooth-scroll exact page.
+                try {
+                    int dy = forward ? child.getBottom()
+                            : child.getTop() - rv.getHeight();
+                    rv.getClass().getMethod("smoothScrollBy",
+                            int.class, int.class)
+                            .invoke(rv, 0, dy);
+                    diag("adblock pager smooth dy=" + dy);
+                } catch (Throwable ignored2) {}
+                return true;
+            } catch (Throwable t) {
+                diag("adblock pager jump fail pos=" + pos
+                        + " err=" + t);
+            }
+            // LayoutManager scrollToPositionWithOffset.
+            try {
+                Object lm = rv.getClass().getMethod(
+                        "getLayoutManager").invoke(rv);
+                if (lm != null) {
+                    lm.getClass().getMethod(
+                            "scrollToPositionWithOffset",
+                            int.class, int.class)
+                            .invoke(lm, target, 0);
+                    diag("adblock pager jump via=layoutmanager pos="
+                            + pos + "->" + target + " " + why);
+                    return true;
+                }
+            } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private static void restoreAdPageWhenPast(final View container,
+            final ViewGroup rv, final String label, final int tries,
+            final boolean forward) {
+        // 1.6bug32: main handler, not container.postDelayed
+        // (a detached container queues it until reattach,
+        // leaving alpha=0 on a recycled normal page).
+        MAIN_HANDLER.postDelayed(new Runnable() {
+            @Override public void run() {
+                try {
+                    int rvH = rv.getHeight();
+                    int overlap = Math.min(container.getBottom(), rvH)
+                            - Math.max(container.getTop(), 0);
+                    if (container.getParent() != rv || rvH <= 0
+                            || overlap <= 0) {
+                        restoreAdPageAlpha(container);
+                        return;
+                    }
+                    if (!subtreeHasAnyAdLabel(container)) {
+                        // Recycled to a normal post: never
+                        // keep it hidden or skip it.
+                        restoreAdPageAlpha(container);
+                        return;
+                    }
+                    // 1.6bug31: never fight Zen's own
+                    // gesture with a retry scroll.
+                    if (!userGestureSettled(250)) {
+                        if (tries < 20)
+                            restoreAdPageWhenPast(container, rv,
+                                    label, tries + 1, forward);
+                        else restoreAdPageAlpha(container);
+                        return;
+                    }
+                    if (tries < 6) {
+                        diag("adblock reels skip-retry label=" + label
+                                + " childTop=" + container.getTop()
+                                + " try=" + tries);
+                        jumpPagerPast(rv, container, forward,
+                                "retry");
+                        // 1.6bug39: never sit on a black page.
+                        // If jump keeps failing, show the ad
+                        // (fail-visible) instead of alpha-0.
+                        if (tries >= 2) restoreAdPageAlpha(container);
+                        restoreAdPageWhenPast(container, rv, label, tries + 1, forward);
+                    } else {
+                        restoreAdPageAlpha(container);
+                    }
+                } catch (Throwable ignored) {
+                    restoreAdPageAlpha(container);
+                }
+            }
+        }, 350); // 1.6bug39: instant jump settles fast
+    }
+
+    private static void watchPreloadedAdPage(final View container,
+            final ViewGroup rv, final String label) {
+        if (container == null || rv == null) return;
+        // Hide first, even if already watching: identification
+        // alone must make the page invisible before entry.
+        hideAdPage(container);
+        synchronized (preloadWatching) {
+            if (preloadWatching.containsKey(container)) return;
+            preloadWatching.put(container, Boolean.TRUE);
+        }
+        diag("adblock reels preload-watch label=" + label
+                + " childTop=" + container.getTop()
+                + " rvH=" + rv.getHeight() + " hidden=alpha0");
+        final int[] attempts = new int[]{0};
+        final Runnable[] self = new Runnable[1];
+        self[0] = new Runnable() {
+            @Override public void run() {
+                try {
+                    if (container.getParent() != rv
+                            || !container.isShown()
+                            || attempts[0]++ > 900) {
+                        synchronized (preloadWatching) {
+                            preloadWatching.remove(container);
+                        }
+                        restoreAdPageAlpha(container);
+                        return;
+                    }
+                    // ~every 512ms: recycled-to-normal check.
+                    if (attempts[0] % 32 == 0
+                            && !subtreeHasAnyAdLabel(container)) {
+                        synchronized (preloadWatching) {
+                            preloadWatching.remove(container);
+                        }
+                        restoreAdPageAlpha(container);
+                        diag("adblock reels preload-watch label-gone"
+                                + " label=" + label);
+                        return;
+                    }
+                    // 1.6bug31/32: Zen is actively dragging /
+                    // just flung; wait for the gesture to
+                    // settle before skip-scroll (page is
+                    // alpha-0 meanwhile, so waiting is safe
+                    // and cannot bounce against his swipe).
+                    if (!userGestureSettled(250)) {
+                        MAIN_HANDLER.postDelayed(self[0], 16);
+                        return;
+                    }
+                    hideAdPage(container);
+                    int rvH = rv.getHeight();
+                    int top = container.getTop();
+                    int overlap = Math.min(container.getBottom(), rvH)
+                            - Math.max(top, 0);
+                    if (rvH > 0 && overlap > 0) {
+                        if (!subtreeHasAnyAdLabel(container)) {
+                            synchronized (preloadWatching) {
+                                preloadWatching.remove(container);
+                            }
+                            restoreAdPageAlpha(container);
+                            diag("adblock reels preload-watch"
+                                    + " label-gone-at-skip label="
+                                    + label);
+                            return;
+                        }
+                        long now = System.currentTimeMillis();
+                        synchronized (reelsSkippedAt) {
+                            Long prev = reelsSkippedAt.get(container);
+                            if (prev != null && now - prev < 700) {
+                                MAIN_HANDLER.postDelayed(self[0], 16);
+                                return;
+                            }
+                            reelsSkippedAt.put(container, now);
+                        }
+                        synchronized (preloadWatching) {
+                            preloadWatching.remove(container);
+                        }
+                        // Direction-aware: next ad entering from
+                        // below -> land on the page after it;
+                        // prev ad entering from above -> land on
+                        // the page before it. dy from geometry,
+                        // not a fixed page, so a partial swipe
+                        // does not overshoot a normal page.
+                        diag("adblock reels skip label=" + label
+                                + " source=preload-watch"
+                                + " childTop=" + top + " rvH=" + rvH
+                                + " overlap=" + overlap);
+                        jumpPagerPast(rv, container, top >= 0,
+                                "preload-watch");
+                        restoreAdPageWhenPast(container, rv, label, 0, top >= 0);
+                        return;
+                    }
+                    MAIN_HANDLER.postDelayed(self[0], 16);
+                } catch (Throwable ignored) {
+                    synchronized (preloadWatching) {
+                        preloadWatching.remove(container);
+                    }
+                    restoreAdPageAlpha(container);
+                }
+            }
+        };
+        MAIN_HANDLER.postDelayed(self[0], 16);
+    }
+
+    private static boolean isCurrentReelsPage(View child, ViewGroup rv) {
+        if (child == null || rv == null) return false;
+        int rvH = rv.getHeight();
+        if (rvH <= 0) return false;
+        int top = child.getTop();
+        if (Math.abs(top) >= rvH * 0.5f) return false;
+        int overlap = Math.min(child.getBottom(), rvH)
+                - Math.max(top, 0);
+        return overlap > rvH * 0.5f;
+    }
+
+    // Label itself inside the visible window (a preloaded
+    // page's label is fully off-screen). Scan path only: the
+    // collapse path fires from setText/sweep where the label
+    // may be momentarily clipped, so it uses page geometry
+    // alone and feed behaviour stays unchanged.
+    private static boolean labelOnScreen(View label) {
+        try {
+            android.graphics.Rect r = new android.graphics.Rect();
+            return label.getGlobalVisibleRect(r) && !r.isEmpty();
+        } catch (Throwable ignored) { return false; }
+    }
+
     private static void collapseForLabel(final View label,
             final String labelText, final int attempt, final String source) {
         try { collapseForLabelInner(label, labelText, attempt, source); }
@@ -1226,7 +3041,26 @@ public class InstagramHook {
         boolean combinedPromo = "为你推荐".equals(labelText)
                 && "sweep".equals(source)
                 && viewHasExactText(label, labelText);
-        if (!combinedPromo && adLabelString(label) == null) return; // rebound already
+        if (!combinedPromo && adLabelString(label) == null) {
+            // Rebound already: undo any synchronous alpha
+            // hide so the normal post is not left blank.
+            try {
+                View c = findPostContainer(label);
+                if (c != null) restoreAdPageAlpha(c);
+            } catch (Throwable ignored) {}
+            return;
+        }
+        // 1.6bug32: common entry gate -- weak CTA alone
+        // never collapses/skips, whichever path found it
+        // (setText / sweep / bind / reels-scan).
+        if (!combinedPromo && adLabelKind(labelText) == 2
+                && !isStrongAdLabel(labelText)) {
+            try {
+                View c = findPostContainer(label);
+                if (c != null) restoreAdPageAlpha(c);
+            } catch (Throwable ignored) {}
+            return;
+        }
         View container = findPostContainer(label);
         if (container == null) {
             if (attempt < 3) {
@@ -1236,10 +3070,18 @@ public class InstagramHook {
                         catch (Throwable ignored) {}
                     }
                 }, 80);
-            } else if (System.currentTimeMillis() - lastAdSkipLogAt > 5000) {
-                lastAdSkipLogAt = System.currentTimeMillis();
-                diag("adblock view-label no container label=" + labelText
-                        + " source=" + source);
+            } else {
+                // 1.6bug31: no container ever found; the
+                // setText alpha hide must not stick.
+                try {
+                    View c = findPostContainer(label);
+                    if (c != null) restoreAdPageAlpha(c);
+                } catch (Throwable ignored) {}
+                if (System.currentTimeMillis() - lastAdSkipLogAt > 5000) {
+                    lastAdSkipLogAt = System.currentTimeMillis();
+                    diag("adblock view-label no container label=" + labelText
+                            + " source=" + source);
+                }
             }
             return;
         }
@@ -1256,6 +3098,7 @@ public class InstagramHook {
             // test33: promo header row alone is short; the exact
             // 为你精选/获取应用 label + wide gate is the guard.
             if (!wide) {
+                restoreAdPageAlpha(container);
                 if (System.currentTimeMillis() - lastAdSkipLogAt > 5000) {
                     lastAdSkipLogAt = System.currentTimeMillis();
                     diag("adblock view-label skip implausible label=" + labelText
@@ -1274,11 +3117,108 @@ public class InstagramHook {
         // 了解更多) whose media/header already collapsed:
         // collapse CTA plus up to 3 actions/caption rows on
         // each side, stopping at media/header/story rows.
+        // 1.6bug19 Reels: sponsored page is a full-screen
+        // ViewPager2/RecyclerView child; collapsing its height
+        // breaks pager snapping and the label sits deep in the
+        // page tree (Binance ad stayed visible). Hide by
+        // auto-scrolling past the page instead.
+        // 1.6bug22: CTA (详细了解) on a full-screen Reels page
+        // is also an ad page; kind==1-only skip missed it when
+        // the sponsored label was ellipsized/unscanned.
+        if ((kind == 1 || kind == 2)
+                && container.getParent() instanceof ViewGroup
+                && container.getParent().getClass().getName()
+                        .contains("RecyclerView")) {
+            ViewGroup rv = (ViewGroup) container.getParent();
+            if (rv.getHeight() > 0
+                    && container.getHeight() >= rv.getHeight() * 0.9f) {
+                // 1.6bug24: preloaded prev/next Reels page
+                // (setText/sweep can bind it off-screen): never
+                // scroll for it, and never fall through to row
+                // collapse either (0-height page breaks pager
+                // snapping). It is re-hit once it becomes the
+                // current page. Guard lives only in this
+                // full-screen branch; the feed row-collapse
+                // paths below are untouched.
+                if (!isCurrentReelsPage(container, rv)) {
+                    long nowOff = System.currentTimeMillis();
+                    if (nowOff - lastReelsOffpageLogAt > 5000) {
+                        lastReelsOffpageLogAt = nowOff;
+                        diag("adblock reels label-offpage label="
+                                + labelText + " source=" + source
+                                + " childTop=" + container.getTop()
+                                + " rvH=" + rv.getHeight());
+                    }
+                    watchPreloadedAdPage(container, rv, labelText);
+                    return;
+                }
+                long now = System.currentTimeMillis();
+                // 1.6bug32: current-page skip had no touch
+                // guard -- synthetic scroll during Zen's own
+                // drag/fling fought the pager and bounced
+                // back. Hide now (invisible), retry the skip
+                // once the gesture settles; give up to the
+                // sweep after ~12 retries, restoring alpha.
+                if (!userGestureSettled(250)) {
+                    hideAdPage(container);
+                    if (attempt < 12) {
+                        final View flabel = label;
+                        final String flabelText = labelText;
+                        final int fattempt = attempt;
+                        final String fsource = source;
+                        MAIN_HANDLER.postDelayed(new Runnable() {
+                            @Override public void run() {
+                                collapseForLabel(flabel, flabelText,
+                                        fattempt + 1, fsource);
+                            }
+                        }, 400);
+                    } else {
+                        restoreAdPageAlpha(container);
+                    }
+                    return;
+                }
+                synchronized (reelsSkippedAt) {
+                    Long prev = reelsSkippedAt.get(container);
+                    if (prev != null && now - prev < 1200) return; // 1.6bug25 was 4000
+                    reelsSkippedAt.put(container, now);
+                }
+                diag("adblock reels skip label=" + labelText
+                        + " source=" + source
+                        + " h=" + container.getHeight());
+                hideAdPage(container);
+                restoreAdPageWhenPast(container, rv, labelText, 0, true);
+                final ViewGroup frv = rv;
+                final View fcontainer = container;
+                frv.post(new Runnable() {
+                    @Override public void run() {
+                        jumpPagerPast(frv, fcontainer, true,
+                                "collapse-current");
+                    }
+                });
+                return;
+            }
+        }
+        // 1.6bug31: Suggested header on a full-screen
+        // Reels page is a NORMAL suggested reel. Falling
+        // through collapsed the page + next page as feed
+        // rows (height 0, pager broken). Feed promo cards
+        // (container much shorter than the RV) still
+        // collapse below.
+        if (kind == 3
+                && container.getParent() instanceof ViewGroup
+                && container.getParent().getClass().getName()
+                        .contains("RecyclerView")) {
+            ViewGroup rv3 = (ViewGroup) container.getParent();
+            if (rv3.getHeight() > 0
+                    && container.getHeight() >= rv3.getHeight() * 0.9f) {
+                restoreAdPageAlpha(container);
+                return;
+            }
+        }
         boolean standaloneCta = kind == 2
                 && ("详细了解".equals(labelText)
                     || "立即安装".equals(labelText)
-                    || "获取应用".equals(labelText)
-                    || "了解更多".equals(labelText));
+                    || "获取应用".equals(labelText));
         if (standaloneCta
                 && container.getParent() instanceof ViewGroup
                 && container.getParent().getClass().getName()
@@ -1349,15 +3289,20 @@ public class InstagramHook {
                         j < rv.getChildCount() && rows.size() < maxRows; j++) {
                     View sib = rv.getChildAt(j);
                     if (sib == null || isStoryRow(sib)) break;
-                    boolean cta = subtreeHasAdKind(sib, 2);
+                    boolean cta = subtreeHasStrongCta(sib);
                     if (!cta && isNextPostHeader(sib)) break;
                     if (kind != 3 && !cta && isHeaderLikeRow(sib)) {
                         // Before media: next post. After media:
-                        // allow actions + caption/likes (2 short
-                        // rows), then a short row is next header.
-                        if (!seenMedia || shortTail >= 2) break;
+                        // allow actions/caption/date/comments
+                        // (4 short rows), then next header.
+                        if (!seenMedia || shortTail >= 4) break;
                         shortTail++;
                     } else if (sib.getHeight() > 400) {
+                        // 1.6bug17: a second tall row is the
+                        // next post's media (diag rows=6 ate a
+                        // 1920 normal post); never expand past
+                        // this post's own media.
+                        if (seenMedia) break;
                         seenMedia = true;
                     } else if (seenMedia && sib.getHeight() > 0
                             && sib.getHeight() <= 400 && !cta) {
@@ -1398,14 +3343,88 @@ public class InstagramHook {
         }
     }
 
+    // 1.6bug41: Litho/RV rebind restores a collapsed row's
+    // height+visibility (diag re-collapse restored h=1080
+    // a second after hide = white/ad flash until the next
+    // sweep). Guard each collapsed row: any layout that
+    // resurrects it re-collapses next frame; alpha 0 (set
+    // in collapseRow) covers the gap. Recycling restore
+    // removes the state first, so guard then no-ops.
+    private static void installCollapseGuard(final View row) {
+        synchronized (collapseGuardInstalled) {
+            if (collapseGuardInstalled.containsKey(row)) return;
+            collapseGuardInstalled.put(row, Boolean.TRUE);
+        }
+        try {
+            row.addOnLayoutChangeListener(
+                    new View.OnLayoutChangeListener() {
+                @Override public void onLayoutChange(View v,
+                        int l, int t, int r, int b, int ol,
+                        int ot, int orr, int ob) {
+                    boolean collapsed;
+                    synchronized (collapsedContainers) {
+                        collapsed = collapsedContainers
+                                .containsKey(v);
+                    }
+                    if (!collapsed) return;
+                    if (v.getVisibility() != View.VISIBLE
+                            && b - t <= 0) return;
+                    MAIN_HANDLER.post(new Runnable() {
+                        @Override public void run() {
+                            boolean still;
+                            synchronized (collapsedContainers) {
+                                still = collapsedContainers
+                                        .containsKey(row);
+                            }
+                            if (still && (row.getVisibility()
+                                            == View.VISIBLE
+                                    || row.getHeight() > 0)) {
+                                collapseRow(row);
+                                if (row.getParent()
+                                        instanceof View) {
+                                    ((View) row.getParent())
+                                            .requestLayout();
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+        } catch (Throwable ignored) {}
+    }
+
     // Collapse one row; returns true if newly collapsed.
     private static boolean collapseRow(View row) {
+        installCollapseGuard(row);
         synchronized (collapsedContainers) {
-            if (collapsedContainers.containsKey(row)) return false;
+            if (collapsedContainers.containsKey(row)) {
+                // 1.6bug17: rows collapsed at height 0 (diag
+                // heights=[143,0,0]) get height/visibility
+                // restored by Litho layout, leaving the ad
+                // media+caption on screen (Binance). Re-apply.
+                if (row.getVisibility() == View.VISIBLE
+                        || row.getHeight() > 0) {
+                    ViewGroup.LayoutParams lp0 = row.getLayoutParams();
+                    if (lp0 != null) { lp0.height = 0; row.setLayoutParams(lp0); }
+                    try { row.setMinimumHeight(0); } catch (Throwable ignored2) {}
+                    row.setPadding(0, 0, 0, 0);
+                    try { row.setAlpha(0f); } catch (Throwable ignored2) {}
+                    row.setVisibility(View.GONE);
+                    return true;
+                }
+                return false;
+            }
         }
         CollapsedState st = new CollapsedState();
         st.visibility = row.getVisibility();
-        st.alpha = row.getAlpha();
+        // 1.6bug31: row may already be alpha-0 from the
+        // synchronous setText/preload hide; capturing 0 here
+        // made restoreGroup resurrect a normal recycled
+        // post invisible. Capture the pre-hide alpha.
+        synchronized (adPageHiddenAlpha) {
+            Float orig = adPageHiddenAlpha.get(row);
+            st.alpha = orig != null ? orig : row.getAlpha();
+        }
         ViewGroup.LayoutParams lp = row.getLayoutParams();
         st.hasParams = lp != null;
         st.height = lp != null ? lp.height : 0;
@@ -1427,6 +3446,7 @@ public class InstagramHook {
         }
         // Mutate params in place (no setLayoutParams per row);
         // caller requestLayouts the parent once per group.
+        try { row.setMinimumHeight(0); } catch (Throwable ignored) {}
         if (lp != null) {
             lp.height = 0;
             if (lp instanceof ViewGroup.MarginLayoutParams) {
@@ -1439,7 +3459,17 @@ public class InstagramHook {
             }
         }
         row.setPadding(0, 0, 0, 0);
+        // 1.6bug41: alpha 0 so a Litho-restored height
+        // shows nothing (no white gap) until guard
+        // re-collapses; restoreGroup puts st.alpha back.
+        try { row.setAlpha(0f); } catch (Throwable ignored) {}
         row.setVisibility(View.GONE);
+        // 1.6bug40: Litho rows ignore in-place lp mutation;
+        // setLayoutParams forces RV item re-measure (white
+        // media area was height retained, content hidden).
+        if (lp != null) row.setLayoutParams(lp);
+        if (row.getParent() instanceof View)
+            ((View) row.getParent()).requestLayout();
         return true;
     }
 
@@ -1488,10 +3518,10 @@ public class InstagramHook {
                 for (CharSequence c : cs) {
                     if (c == null) continue;
                     String t = c.toString().trim();
+                    int kind = adLabelKind(t);
                     if (t.equals("为你推荐") || t.equals("原创音频")
-                            || t.equals("赞助内容")
-                            || t.equals("为你精选")
-                            || t.equalsIgnoreCase("Sponsored")) {
+                            || t.equalsIgnoreCase("Original audio")
+                            || kind == 1 || kind == 3) {
                         return true;
                     }
                 }
@@ -1516,6 +3546,29 @@ public class InstagramHook {
 
     // Fail-open capped subtree check for an ad-label kind
     // (2 = CTA such as 立即安装） inside one feed row.
+    // 1.6bug32: strong-CTA variant; a weak CTA in the next
+    // normal post must not extend a collapsed group into it.
+    private static boolean subtreeHasStrongCta(View root) {
+        try {
+            java.util.ArrayDeque<View> stack =
+                    new java.util.ArrayDeque<View>();
+            stack.push(root);
+            int budget = 200;
+            while (!stack.isEmpty() && budget-- > 0) {
+                View v = stack.pop();
+                String l = anyViewLabel(v);
+                if (l != null && adLabelKind(l) == 2
+                        && isStrongAdLabel(l)) return true;
+                if (v instanceof ViewGroup) {
+                    ViewGroup g = (ViewGroup) v;
+                    for (int i = g.getChildCount() - 1; i >= 0; i--)
+                        stack.push(g.getChildAt(i));
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
     private static boolean subtreeHasAdKind(View root, int kind) {
         try {
             java.util.ArrayDeque<View> stack =
@@ -1587,6 +3640,7 @@ public class InstagramHook {
         }
         if (container == null) return;
         restoreGroup(container);
+        restoreAdPageAlpha(container);
     }
 
     // test18 cold-start sweep: cached sponsored posts may already be
@@ -1595,6 +3649,18 @@ public class InstagramHook {
     // cap 1500, for 赞助内容/Sponsored text or contentDescription,
     // collapsing the sponsored row group immediately. Skips the
     // scan entirely when no RecyclerView is visible (smoothness).
+    // 1.6bug12: last sweep signature per RecyclerView; when
+    // nothing scrolled/changed, rescanning visible subtrees
+    // every tick only burns main-thread time (flicker).
+    private static final java.util.WeakHashMap<ViewGroup, String>
+            lastSweepSig = new java.util.WeakHashMap<ViewGroup, String>();
+    private static final java.util.WeakHashMap<ViewGroup, Long>
+            lastSweepAt = new java.util.WeakHashMap<ViewGroup, Long>();
+    private static final java.util.WeakHashMap<View, Long>
+            reelsSkippedAt = new java.util.WeakHashMap<View, Long>();
+    private static final java.util.WeakHashMap<View, Long>
+            lastChildScanAt = new java.util.WeakHashMap<View, Long>();
+
     private static synchronized void startColdStartSweep() {
         if (coldSweepStarted) return;
         coldSweepStarted = true;
@@ -1603,34 +3669,25 @@ public class InstagramHook {
             @Override public void run() {
                 try { sweepSponsoredLabels(); }
                 catch (Throwable t) { logExcThrottled("coldSweep", t); }
-                h.postDelayed(this, 200);
+                // 1.6bug32: 120ms full-window scan taxed
+                // scrolling; setText hook + preload watch are
+                // the fast paths, sweep is the fallback.
+                h.postDelayed(this, 300);
             }
-        }, 200);
+        }, 300);
     }
 
+    // 1.6bug27: single source of truth. This set had drifted
+    // from adLabelKind (missing Get app, 广告· prefix), so the
+    // RV sweep missed labels the setText hook would catch.
     private static String sponsoredSweepLabel(View v) {
         try {
             CharSequence[] candidates = new CharSequence[2];
             if (v instanceof TextView) candidates[0] = ((TextView) v).getText();
             candidates[1] = v.getContentDescription();
             for (CharSequence c : candidates) {
-                if (c == null || c.length() == 0 || c.length() > 24) continue;
-                String t = c.toString().trim();
-                if (t.contains("赞助内容")
-                        || t.equalsIgnoreCase("Sponsored")
-                        || t.toLowerCase(Locale.US).startsWith("sponsored")
-                        // test33 promo: exact labels only, so
-                        // normal posts never match.
-                        || t.equals("为你精选")
-                        || t.equals("获取应用")
-                        // test35 standalone CTA tail: media may
-                        // already be collapsed while CTA/actions/
-                        // caption remain visible.
-                        || t.equals("详细了解")
-                        || t.equals("立即安装")
-                        || t.equals("了解更多")) {
-                    return t;
-                }
+                if (c != null && adLabelKind(c) != 0)
+                    return c.toString().trim();
             }
         } catch (Throwable ignored) {}
         return null;
@@ -1649,7 +3706,7 @@ public class InstagramHook {
         for (View root : roots) {
             if (root.getVisibility() != View.VISIBLE) continue;
             java.util.List<ViewGroup> recyclers = new ArrayList<ViewGroup>();
-            findRecyclerViews(root, recyclers, new int[]{600});
+            findRecyclerViews(root, recyclers, new int[]{3000});
             for (ViewGroup rv : recyclers) {
                 if (rv.isShown() && rv.getWidth() > 0 && rv.getHeight() > 0
                         && rv.getChildCount() > 0) {
@@ -1657,8 +3714,52 @@ public class InstagramHook {
                 }
             }
         }
+        // 1.6bug23: Reels pager may not be reached by RV
+        // discovery (nested/hidden siblings); scan visible
+        // window subtree directly for ad labels.
+        reelsWindowScan(roots, visible);
         if (visible.isEmpty()) return; // no feed on screen: skip scan
         for (ViewGroup rv : visible) {
+            // 1.6bug12 signature skip: unchanged scroll/children
+            // means the same rows were already swept; async label
+            // binds are covered by the setText hook.
+            try {
+                View first = rv.getChildCount() > 0
+                        ? rv.getChildAt(0) : null;
+                // 1.6bug16: no scroll-top in signature (it
+                // changed every tick while scrolling, forcing a
+                // full rescan + flash); child identities change
+                // when a new row enters, which is what matters.
+                View last = rv.getChildCount() > 0
+                        ? rv.getChildAt(rv.getChildCount() - 1) : null;
+                int restored = 0;
+                synchronized (collapsedContainers) {
+                    for (int ci = 0; ci < rv.getChildCount(); ci++) {
+                        View cc = rv.getChildAt(ci);
+                        if (cc != null
+                                && collapsedContainers.containsKey(cc)
+                                && (cc.getVisibility() == View.VISIBLE
+                                    || cc.getHeight() > 0)) restored++;
+                    }
+                }
+                String sig = rv.getChildCount() + ":"
+                        + System.identityHashCode(first) + ":"
+                        + System.identityHashCode(last) + ":"
+                        + rv.getHeight() + ":r" + restored;
+                synchronized (lastSweepSig) {
+                    // 1.6bug22: same signature forever skipped
+                    // labels bound after the first scan (Reels
+                    // ad at 21:05, child identities unchanged).
+                    // Rescan an unchanged RV at most every 2s.
+                    long nowSig = System.currentTimeMillis();
+                    Long prevAt = lastSweepAt.get(rv);
+                    if (sig.equals(lastSweepSig.get(rv))
+                            && prevAt != null
+                            && nowSig - prevAt < 2000) continue;
+                    lastSweepSig.put(rv, sig);
+                    lastSweepAt.put(rv, nowSig);
+                }
+            } catch (Throwable ignored) {}
             // test33: visible + edge direct children (viewport
             // plus an 800px peek margin each side, so a sponsored
             // header about to peek in is caught), 300-node budget
@@ -1667,14 +3768,698 @@ public class InstagramHook {
             int rvH = rv.getHeight();
             for (int i = 0; i < rv.getChildCount(); i++) {
                 View child = rv.getChildAt(i);
-                if (child == null
-                        || child.getVisibility() != View.VISIBLE) continue;
+                if (child == null) continue;
+                boolean collapsedChild;
+                synchronized (collapsedContainers) {
+                    collapsedChild = collapsedContainers.containsKey(child);
+                }
+                if (child.getVisibility() != View.VISIBLE
+                        && !collapsedChild) continue;
                 if (child.getBottom() <= -800
                         || child.getTop() >= rvH + 800) {
                     continue;
                 }
-                scanChildSubtree(child, new int[]{300});
+                // Per-child rescan throttle: same row at most
+                // every 1.2s; newly entered rows scan at once
+                // (sponsored header caught in the 800px margin
+                // before it is visible, no pop-in flash).
+                long nowMs = System.currentTimeMillis();
+                boolean restoredChild;
+                synchronized (collapsedContainers) {
+                    restoredChild = collapsedContainers.containsKey(child)
+                            && (child.getVisibility() == View.VISIBLE
+                                || child.getHeight() > 0);
+                }
+                if (!restoredChild) {
+                    synchronized (lastChildScanAt) {
+                        Long prev = lastChildScanAt.get(child);
+                        if (prev != null && nowMs - prev < 1200) continue;
+                        lastChildScanAt.put(child, nowMs);
+                    }
+                }
+                scanChildSubtree(child, new int[]{
+                        child.getHeight() >= rvH * 0.9f ? 2500 : 200});
             }
+        }
+    }
+
+
+    private static volatile long lastReelsScanAt;
+    private static volatile long lastReelsLogAt;
+    private static volatile long lastReelsOffpageLogAt;
+    private static final java.util.concurrent.ConcurrentHashMap<Class<?>, Object>
+            getTextMethods = new java.util.concurrent.ConcurrentHashMap<Class<?>, Object>();
+
+    private static String anyViewLabel(View v) {
+        String l = sponsoredSweepLabel(v);
+        if (l != null) return l;
+        // Litho/custom CTA may expose getText() without being
+        // a TextView (shared with adLabelString, 1.6bug24).
+        // TextView getText was already read above; reflecting
+        // it again per node only burns main-thread scan time.
+        if (v instanceof TextView) return null;
+        return reflectedGetTextLabel(v);
+    }
+
+    private static volatile String lastReelsScanSig = "";
+    private static volatile long lastReelsFullScanAt;
+
+    private static String reelsScanSig(List<View> roots,
+            java.util.List<ViewGroup> visibleRvs) {
+        StringBuilder b = new StringBuilder();
+        for (View root : roots) {
+            b.append(System.identityHashCode(root)).append(':')
+             .append(root instanceof ViewGroup
+                     ? ((ViewGroup) root).getChildCount() : 0)
+             .append(':').append(root.getHeight()).append(';');
+        }
+        for (ViewGroup rv : visibleRvs) {
+            View first = rv.getChildCount() > 0
+                    ? rv.getChildAt(0) : null;
+            View last = rv.getChildCount() > 0
+                    ? rv.getChildAt(rv.getChildCount() - 1) : null;
+            b.append(System.identityHashCode(rv)).append(':')
+             .append(rv.getChildCount()).append(':')
+             .append(System.identityHashCode(first)).append(':')
+             .append(first != null ? first.getTop() : 0).append(':')
+             .append(System.identityHashCode(last)).append(';');
+        }
+        return b.toString();
+    }
+
+    private static volatile long lastNoRvSkipAt;
+    private static volatile int noRvSkipStage;
+
+    // 1.6bug24: Reels lead-form / overlay ad (21:18 diag):
+    // label 赞助内容 scanned on screen at the window bottom
+    // but with no RecyclerView ancestor (rv=none childH=43),
+    // so the full-screen-page branch never fired and the ad
+    // stayed. Act without an RV ancestor: scroll a visible
+    // full-screen RV if one exists, else close-button click
+    // for a lead-form overlay, else a synthetic swipe-up on
+    // the window root. Guards: label on screen in the bottom
+    // quarter of a full-height window (feed sponsored headers
+    // sit at a post top and always have an RV ancestor, so
+    // rv=none + bottom label is a full-screen page), and no
+    // feed-only RV on screen.
+
+    // 1.6bug30: Suggested-for-you grid ad page (diag 21:47:50
+    // label=赞助内容 rv=none childH=49, 21:48:00 Suggested
+    // for you rv=none childH=78, no hide/skip): the sponsored
+    // label sits in the page header, above the 0.6*rootH gate
+    // below, and there is no RV ancestor / visible RV at all,
+    // so neither the feed sweep nor the bottom-label skip
+    // ever fired. The Pando layer also misses this unit (a
+    // sponsored tile nested in a SUGGESTED_* wrapper, which
+    // isAdUnitName treats as organic). Evidence required
+    // before acting, to avoid false positives: a kind-1
+    // sponsored label on screen AND (a Suggested/为你精选
+    // header OR >=4 distinct image-grid tiles) in the same
+    // window, with no visible RecyclerView (feed/explore
+    // grids keep their RV and stay with the sweep). A normal
+    // Suggested page has no sponsored label and is untouched.
+    // Returns {tiles, suggested?1:0} or null when not proven.
+    // 1.6bug31: evidence was recomputed (full-window
+    // scan + visible-rect per tile candidate) on every
+    // 120ms scan while touch/cooldown/stage-cap blocked
+    // action, and once per label per scan. Cache 1s,
+    // keyed by label view + text.
+    private static View lastGridLabelView;
+    private static String lastGridLabelText;
+    private static int[] lastGridEvidence;
+    private static long lastGridEvidenceAt;
+
+    private static int[] gridAdEvidenceCached(View root, View labelView,
+            String label, int rootW, int rootH) {
+        long now = System.currentTimeMillis();
+        if (labelView == lastGridLabelView
+                && label != null && label.equals(lastGridLabelText)
+                && now - lastGridEvidenceAt < 1000) {
+            return lastGridEvidence;
+        }
+        int[] ev = gridAdEvidence(root, rootW, rootH);
+        lastGridLabelView = labelView;
+        lastGridLabelText = label;
+        lastGridEvidence = ev;
+        lastGridEvidenceAt = now;
+        return ev;
+    }
+
+    private static int[] gridAdEvidence(View root, int rootW, int rootH) {
+        boolean sponsored = false, suggested = false;
+        java.util.HashSet<String> tileBounds =
+                new java.util.HashSet<String>();
+        java.util.ArrayDeque<View> stack =
+                new java.util.ArrayDeque<View>();
+        stack.push(root);
+        int budget = 6000;
+        android.graphics.Rect vr = new android.graphics.Rect();
+        while (!stack.isEmpty() && budget-- > 0) {
+            View v = stack.pop();
+            if (v != root && v.getVisibility() != View.VISIBLE) continue;
+            String label = anyViewLabel(v);
+            if (label != null) {
+                int kind = adLabelKind(label);
+                if (kind == 1 && labelOnScreen(v)) sponsored = true;
+                if (kind == 3 && labelOnScreen(v)) suggested = true;
+            }
+            if (v != root && !(v instanceof TextView)) {
+                int w = v.getWidth(), h = v.getHeight();
+                if (w >= rootW * 0.18f && w <= rootW * 0.6f
+                        && h >= rootH * 0.08f && h <= rootH * 0.45f
+                        && w >= h * 0.5f && w <= h * 2f
+                        && v.getGlobalVisibleRect(vr) && !vr.isEmpty()) {
+                    tileBounds.add(vr.left + "," + vr.top + ","
+                            + vr.width() + "x" + vr.height());
+                }
+            }
+            if (v instanceof ViewGroup) {
+                ViewGroup g = (ViewGroup) v;
+                for (int i = g.getChildCount() - 1; i >= 0; i--)
+                    stack.push(g.getChildAt(i));
+            }
+        }
+        if (!sponsored) return null;
+        if (!suggested && tileBounds.size() < 4) return null;
+        return new int[]{tileBounds.size(), suggested ? 1 : 0};
+    }
+
+    // Hide the grid-ad page container (outermost ancestor
+    // below the root covering most of the window) while the
+    // skip swipe runs, so the ad is not watched sliding away.
+    // Alpha is restored on a timer regardless of outcome, so
+    // a recycled/normal page can never stay blank.
+    private static final java.util.WeakHashMap<View, Long>
+            gridHideUntil = new java.util.WeakHashMap<View, Long>();
+
+    private static void hideGridAdPage(View root, View labelView,
+            int rootW, int rootH) {
+        View page = null;
+        View cur = labelView;
+        while (cur.getParent() instanceof View) {
+            cur = (View) cur.getParent();
+            if (cur == root) break;
+            if (cur.getWidth() >= rootW * 0.8f
+                    && cur.getHeight() >= rootH * 0.5f
+                    && cur.getHeight() <= rootH) {
+                page = cur; // keep outermost qualifying
+            }
+        }
+        if (page == null) return;
+        final View fpage = page;
+        hideAdPage(fpage);
+        // 1.6bug31: timer on the (attached) root, not the
+        // page (detached page queues postDelayed until
+        // reattach); deadline map so a re-hide at stage 1
+        // is not undone early by the stage-0 timer.
+        final long until = System.currentTimeMillis() + 2600;
+        synchronized (gridHideUntil) {
+            gridHideUntil.put(fpage, until);
+        }
+        root.postDelayed(new Runnable() {
+            @Override public void run() {
+                synchronized (gridHideUntil) {
+                    Long u = gridHideUntil.get(fpage);
+                    if (u != null && u > until) return;
+                    gridHideUntil.remove(fpage);
+                }
+                restoreAdPageAlpha(fpage);
+            }
+        }, 2600);
+    }
+
+
+    // 1.6bug37: diag 12-17 17:50 rvs=[] while a Binance
+    // Reels ad label was on screen and the synthetic swipe
+    // bounced back (stage0 17:50:35, stage0/1 again
+    // 17:50:53/56). findRecyclerViews skips non-VISIBLE
+    // subtrees and never descends into an RV, so a pager
+    // under a hidden/alpha parent or nested in another RV
+    // is invisible to it. Search the whole window tree
+    // (any visibility, descend into RVs) for a full-screen
+    // RV; prefer shown, then largest.
+    private static ViewGroup findFullscreenRvAnywhere(View root,
+            int rootW, int rootH) {
+        // 1.6bug39: BFS + prune. Old DFS budget 6000 was
+        // eaten by hidden/feed subtrees, pager never found
+        // (diag viewSkipRv=0). Never descend into an RV's
+        // items or a subtree shorter than the pager.
+        ViewGroup best = null;
+        long bestScore = -1;
+        java.util.ArrayDeque<View> queue =
+                new java.util.ArrayDeque<View>();
+        queue.add(root);
+        int budget = 4000;
+        while (!queue.isEmpty() && budget-- > 0) {
+            View v = queue.poll();
+            boolean isRv = v != root && v instanceof ViewGroup
+                    && v.getClass().getName()
+                            .contains("RecyclerView");
+            if (isRv && !v.getClass().getName()
+                            .contains("MainFeedRecyclerView")
+                    && v.getWidth() >= rootW * 0.8f
+                    && v.getHeight() >= rootH * 0.65f) {
+                long score = (long) v.getWidth() * v.getHeight()
+                        + (v.isShown() ? (1L << 40) : 0)
+                        + (((ViewGroup) v).getChildCount() > 0
+                                ? (1L << 39) : 0);
+                if (score > bestScore) {
+                    bestScore = score;
+                    best = (ViewGroup) v;
+                }
+            }
+            if (isRv) continue; // never descend into items
+            if (v instanceof ViewGroup) {
+                if (v != root && v.getHeight() > 0
+                        && v.getHeight() < rootH * 0.65f) continue;
+                ViewGroup g = (ViewGroup) v;
+                for (int i = 0; i < g.getChildCount(); i++)
+                    queue.add(g.getChildAt(i));
+            }
+        }
+        return best;
+    }
+
+    // Force a fresh scan shortly after a skip action so a
+    // bounced-back ad is retried at the next stage instead
+    // of waiting out the scan signature/heartbeat throttle
+    // (diag stage retry took 3s).
+    private static void scheduleSkipRecheck(long delayMs) {
+        lastReelsScanSig = "";
+        lastReelsFullScanAt = 0;
+        MAIN_HANDLER.postDelayed(new Runnable() {
+            @Override public void run() {
+                try { sweepSponsoredLabels(); }
+                catch (Throwable ignored) {}
+            }
+        }, delayMs);
+    }
+
+    private static int fullscreenChildDy(ViewGroup rv) {
+        int dy = rv.getHeight();
+        for (int i = 0; i < rv.getChildCount(); i++) {
+            View c = rv.getChildAt(i);
+            if (c != null && c.getHeight() >= rv.getHeight() * 0.9f
+                    && Math.abs(c.getTop()) < rv.getHeight() * 0.5f
+                    && c.getBottom() > 0) {
+                dy = c.getBottom();
+                break;
+            }
+        }
+        return dy;
+    }
+
+    private static boolean trySkipFullscreenAd(View root, View labelView,
+            String label, java.util.List<ViewGroup> visibleRvs, long now) {
+        try {
+            int rootH = root.getHeight(), rootW = root.getWidth();
+            if (rootH <= 0 || rootW <= 0) return false;
+            android.graphics.Rect r = new android.graphics.Rect();
+            if (!labelView.getGlobalVisibleRect(r) || r.isEmpty()) return false;
+            int[] rootLoc = new int[2];
+            root.getLocationOnScreen(rootLoc);
+            int labelTopInRoot = r.top - rootLoc[1];
+            // 1.6bug30: header-label grid ad page (see
+            // gridAdEvidence); only with no visible RV at
+            // all, so feed/explore can never be swiped here.
+            int[] grid = null;
+            if (visibleRvs.isEmpty()) {
+                // 1.6bug31: grid page may first be hit via
+                // a bottom CTA label; evidence (sponsored +
+                // suggested/tiles) decides, not label height.
+                grid = gridAdEvidenceCached(root, labelView,
+                        label, rootW, rootH);
+            }
+            if (labelTopInRoot < rootH * 0.6f && grid == null) {
+                return false; // header label, not proven grid ad
+            }
+            // 1.6bug32: weak CTA alone never swipes a
+            // fullscreen page (grid path above already
+            // required sponsored+suggested/tiles evidence).
+            if (grid == null && !isStrongAdLabel(label)) {
+                return false;
+            }
+            ViewGroup fullscreenRv = null;
+            for (ViewGroup rv : visibleRvs) {
+                // 1.6bug41: MainFeedRecyclerView is 85% of
+                // root height, so a feed ad label low on
+                // screen was misrouted here as a Reels page
+                // (diag 18:45 rv=MainFeed, jump no-pos, ad
+                // neither collapsed nor skipped). Feed ads
+                // belong to the collapse sweep, never pager.
+                if (rv.getClass().getName()
+                        .contains("MainFeedRecyclerView"))
+                    continue;
+                if (rv.getHeight() >= rootH * 0.8f
+                        && rv.getWidth() >= rootW * 0.8f) {
+                    fullscreenRv = rv;
+                    break;
+                }
+            }
+            if (fullscreenRv == null) {
+                // 1.6bug37: rvs=[] in diag -- pager may be
+                // under a hidden parent / nested. A hidden
+                // fullscreen RV is only trusted when no
+                // visible RV exists (else it could be a
+                // background pager behind the feed).
+                ViewGroup anywhere = findFullscreenRvAnywhere(
+                        root, rootW, rootH);
+                if (anywhere != null && (anywhere.isShown()
+                        || visibleRvs.isEmpty())) {
+                    fullscreenRv = anywhere;
+                } else if (anywhere != null) {
+                    // 1.6bug39: hidden-parent pager trusted
+                    // when its current child verifiably
+                    // carries the strong ad label (diag
+                    // 18:08 pager rejected, swipe looped).
+                    View cc = currentRvChild(anywhere);
+                    if (cc != null
+                            && subtreeHasAnyAdLabel(cc)) {
+                        fullscreenRv = anywhere;
+                    }
+                }
+            }
+            // 1.6bug39: pager-API jump only. Synthetic
+            // swipe never moved the pager (4 swipes, labelTop
+            // frozen) and hideGridAdPage alpha-0 + 2.6s timer
+            // = black screen then ad back. No pager found =
+            // fail-visible: no hide, no swipe, diag why.
+            if (!userGestureSettled(250)) {
+                scheduleSkipRecheck(400);
+                return true;
+            }
+            if (now - lastNoRvSkipAt < 900) return true;
+            if (fullscreenRv == null) {
+                // Lead-form overlay close is the only
+                // non-pager action left, explicit-close only.
+                View close = hasLeadFormText(root)
+                        ? findCloseCandidate(root, rootW, rootH)
+                        : null;
+                if (close != null) {
+                    lastNoRvSkipAt = now;
+                    diag("adblock reels skip label=" + label
+                            + " source=reels-scan-norv via=close-click"
+                            + " labelTop=" + labelTopInRoot);
+                    close.performClick();
+                    scheduleSkipRecheck(950);
+                    return true;
+                }
+                if (now - lastNoRvSkipAt > 5000) {
+                    lastNoRvSkipAt = now;
+                    StringBuilder vr = new StringBuilder();
+                    for (ViewGroup rv : visibleRvs) {
+                        if (vr.length() > 0) vr.append(',');
+                        vr.append(rv.getClass().getSimpleName())
+                          .append('x').append(rv.getChildCount())
+                          .append('h').append(rv.getHeight())
+                          .append(rv.isShown() ? "s" : "h");
+                    }
+                    diag("adblock reels skip fail-visible label="
+                            + label + " labelTop=" + labelTopInRoot
+                            + " rootH=" + rootH
+                            + " visibleRvs=[" + vr + "]"
+                            + " grid=" + (grid != null));
+                }
+                return true;
+            }
+            // Verify current page really is the ad before
+            // jumping: label descendant of current child, or
+            // current child subtree carries a strong label.
+            View curChild = currentRvChild(fullscreenRv);
+            // 1.6bug41: a true pager page fills the RV; a
+            // feed row (1767/2048=86% diag) must not be
+            // jumped/hidden here. Bail to collapse sweep.
+            if (curChild == null
+                    || curChild.getHeight()
+                            < fullscreenRv.getHeight() * 0.9f) {
+                return false;
+            }
+            boolean verified = false;
+            if (curChild != null) {
+                View cur = labelView;
+                while (cur != null) {
+                    if (cur == curChild) { verified = true; break; }
+                    cur = cur.getParent() instanceof View
+                            ? (View) cur.getParent() : null;
+                }
+                if (!verified)
+                    verified = subtreeHasAnyAdLabel(curChild);
+            }
+            if (!verified) {
+                if (now - lastNoRvSkipAt > 5000) {
+                    lastNoRvSkipAt = now;
+                    diag("adblock reels skip unverified label="
+                            + label + " labelTop=" + labelTopInRoot
+                            + " curChild="
+                            + (curChild == null ? "none"
+                                : curChild.getClass()
+                                        .getSimpleName()));
+                }
+                return true;
+            }
+            lastNoRvSkipAt = now;
+            viewSkipRv.incrementAndGet();
+            diag("adblock reels skip label=" + label
+                    + " source=reels-scan-norv via=pager-jump"
+                    + " rv=" + fullscreenRv.getClass().getName()
+                    + " shown=" + fullscreenRv.isShown()
+                    + " children=" + fullscreenRv.getChildCount()
+                    + " labelTop=" + labelTopInRoot
+                    + " rootH=" + rootH + " " + pandoStats());
+            hideAdPage(curChild);
+            final ViewGroup frv = fullscreenRv;
+            final View fchild = curChild;
+            frv.post(new Runnable() {
+                @Override public void run() {
+                    jumpPagerPast(frv, fchild, true, "norv");
+                }
+            });
+            restoreAdPageWhenPast(curChild, fullscreenRv,
+                    label, 0, true);
+            scheduleSkipRecheck(950);
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static boolean hasLeadFormText(View root) {
+        java.util.ArrayDeque<View> stack = new java.util.ArrayDeque<View>();
+        stack.push(root); int budget = 2000;
+        while (!stack.isEmpty() && budget-- > 0) {
+            View v = stack.pop();
+            if (v instanceof TextView && v.isShown()) {
+                CharSequence t = ((TextView) v).getText();
+                if (t != null && labelOnScreen(v)) {
+                    String x = t.toString();
+                    if (x.contains("立即开始") || x.equals("继续")
+                            || x.contains("Get started")) return true;
+                }
+            }
+            if (v instanceof ViewGroup) {
+                ViewGroup g = (ViewGroup) v;
+                for (int i = g.getChildCount() - 1; i >= 0; i--)
+                    stack.push(g.getChildAt(i));
+            }
+        }
+        return false;
+    }
+
+    private static View findCloseCandidate(View root, int rootW, int rootH) {
+        java.util.ArrayDeque<View> stack = new java.util.ArrayDeque<View>();
+        stack.push(root);
+        int budget = 3000;
+        while (!stack.isEmpty() && budget-- > 0) {
+            View v = stack.pop();
+            if (v != root && v.getVisibility() != View.VISIBLE) continue;
+            if (v.isClickable() && v.isShown()
+                    && v.getWidth() > 0 && v.getWidth() <= rootW * 0.2f
+                    && v.getHeight() > 0 && v.getHeight() <= rootH * 0.12f) {
+                // 1.6bug31: position-only top-left candidate
+                // was the back/home button (bug28 bounce);
+                // 立即开始 is also a plain ad CTA, so the
+                // lead-form gate alone does not prove an
+                // overlay. Only click an explicit close.
+                CharSequence cd = v.getContentDescription();
+                String cds = cd == null ? "" : cd.toString();
+                boolean closeDesc = cds.contains("关闭")
+                        || cds.equalsIgnoreCase("Close")
+                        || cds.equalsIgnoreCase("Dismiss");
+                if (closeDesc && labelOnScreen(v)) {
+                    return v;
+                }
+            }
+            if (v instanceof ViewGroup) {
+                ViewGroup g = (ViewGroup) v;
+                for (int i = g.getChildCount() - 1; i >= 0; i--)
+                    stack.push(g.getChildAt(i));
+            }
+        }
+        return null;
+    }
+
+    private static void swipeUp(final View root, final int rootW,
+            final int rootH) {
+        // 1.6bug37: longer, slower, accelerating gesture
+        // starting above the bottom CTA and left of the
+        // right action rail; the old 8-step/96ms swipe at
+        // x=50% was snapped back by the pager (diag
+        // 17:50 stage0 then ad again 3s later).
+        final float x = rootW * 0.35f;
+        final float y0 = rootH * 0.72f, y1 = rootH * 0.12f;
+        final long downAt = android.os.SystemClock.uptimeMillis();
+        dispatchTouch(root, android.view.MotionEvent.ACTION_DOWN,
+                x, y0, downAt, downAt);
+        final int steps = 18;
+        for (int i = 1; i <= steps; i++) {
+            final int step = i;
+            root.postDelayed(new Runnable() {
+                @Override public void run() {
+                    float f = (float) Math.pow(
+                            (double) step / steps, 1.15);
+                    float y = y0 + (y1 - y0) * f;
+                    long t = android.os.SystemClock.uptimeMillis();
+                    dispatchTouch(root,
+                            step == steps
+                                    ? android.view.MotionEvent.ACTION_UP
+                                    : android.view.MotionEvent.ACTION_MOVE,
+                            x, y, downAt, t);
+                }
+            }, i * 16L);
+        }
+    }
+
+    private static void dispatchTouch(View root, int action, float x,
+            float y, long downAt, long eventAt) {
+        android.view.MotionEvent ev = android.view.MotionEvent.obtain(
+                downAt, eventAt, action, x, y, 0);
+        try { root.dispatchTouchEvent(ev); }
+        catch (Throwable ignored) {}
+        ev.recycle();
+    }
+
+    private static void reelsWindowScan(List<View> roots,
+            java.util.List<ViewGroup> visibleRvs) {
+        long now = System.currentTimeMillis();
+        // 1.6bug25: 900ms throttle made the skip land ~1-3s
+        // after the ad page was already on screen (diag
+        // 21:21:50 swipe, 21:21:53 close). Sweep cadence is
+        // 300ms; scan every sweep.
+        if (now - lastReelsScanAt < 300) return; // 1.6bug32 was 120
+        // 1.6bug32: unchanged window signature + recent full
+        // scan = skip; async label binds arrive via setText.
+        // Forced rescan at least every 1s regardless.
+        String sig = reelsScanSig(roots, visibleRvs);
+        if (sig.equals(lastReelsScanSig)
+                && now - lastReelsFullScanAt < 1000) {
+            lastReelsScanAt = now;
+            return;
+        }
+        lastReelsScanSig = sig;
+        lastReelsFullScanAt = now;
+        lastReelsScanAt = now;
+        int nodes = 0;
+        StringBuilder rvInfo = new StringBuilder();
+        for (ViewGroup rv : visibleRvs) {
+            if (rvInfo.length() > 0) rvInfo.append(',');
+            String n = rv.getClass().getName();
+            rvInfo.append(n.substring(n.lastIndexOf('.') + 1))
+                  .append('x').append(rv.getChildCount())
+                  .append('h').append(rv.getHeight());
+        }
+        for (View root : roots) {
+            if (root.getVisibility() != View.VISIBLE) continue;
+            java.util.ArrayDeque<View> stack = new java.util.ArrayDeque<View>();
+            stack.push(root);
+            int budget = 3000; // 1.6bug32 was 6000
+            while (!stack.isEmpty() && budget-- > 0) {
+                View v = stack.pop();
+                if (v != root && v.getVisibility() != View.VISIBLE) continue;
+                nodes++;
+                String label = anyViewLabel(v);
+                if (label != null) {
+                    // Only act when inside a full-screen RV page
+                    // (Reels); feed rows handled by RV sweep.
+                    View child = v; ViewGroup rv = null;
+                    View cur = v;
+                    while (cur.getParent() instanceof View) {
+                        View par = (View) cur.getParent();
+                        if (par.getClass().getName().contains("RecyclerView")
+                                && par instanceof ViewGroup) {
+                            rv = (ViewGroup) par; child = cur; break;
+                        }
+                        cur = par;
+                    }
+                    if (rv != null && rv.getHeight() > 0
+                            && child.getHeight() >= rv.getHeight() * 0.9f
+                            && isCurrentReelsPage(child, rv)
+                            && labelOnScreen(v)) {
+                        diag("adblock reels scan hit label=" + label
+                                + " rv=" + rv.getClass().getName()
+                                + " childH=" + child.getHeight()
+                                + " childTop=" + child.getTop()
+                                + " rvH=" + rv.getHeight());
+                        collapseForLabel(v, label, 0, "reels-scan");
+                        return;
+                    } else if (rv != null && rv.getHeight() > 0
+                            && child.getHeight() >= rv.getHeight() * 0.9f
+                            && adLabelKind(label) <= 2) {
+                        // 1.6bug31: kind-3 Suggested preloaded
+                        // page is normal; watching it alpha-
+                        // hid and auto-skipped suggested reels.
+                        // 1.6bug24: full-screen page but not the
+                        // current one (preloaded prev/next), or
+                        // its label is off-screen. Log throttled
+                        // and keep scanning: the current page's
+                        // label may still be ahead in the tree,
+                        // and this page is re-hit when swiped to.
+                        if (now - lastReelsOffpageLogAt > 5000) {
+                            lastReelsOffpageLogAt = now;
+                            diag("adblock reels label-offpage label="
+                                    + label + " source=reels-scan"
+                                    + " childTop=" + child.getTop()
+                                    + " rvH=" + rv.getHeight()
+                                    + " labelOnScreen=" + labelOnScreen(v));
+                        }
+                        // 1.6bug32: weak CTA on a preloaded
+                        // normal page must not alpha-hide/skip it.
+                        if (isStrongAdLabel(label))
+                            watchPreloadedAdPage(child, rv, label);
+                    } else if (trySkipFullscreenAd(root, v, label,
+                            visibleRvs, now)) {
+                        // 1.6bug24: label in a full-screen
+                        // window without an RV ancestor
+                        // (rv=none): skipped/closed directly.
+                        return;
+                    } else if (now - lastReelsLogAt > 5000) {
+                        lastReelsLogAt = now;
+                        diag("adblock reels scan label-no-fullscreen label="
+                                + label + " rv="
+                                + (rv == null ? "none" : rv.getClass().getName())
+                                + " childH=" + child.getHeight());
+                    }
+                }
+                if (v instanceof ViewGroup) {
+                    ViewGroup g = (ViewGroup) v;
+                    for (int i = g.getChildCount() - 1; i >= 0; i--)
+                        stack.push(g.getChildAt(i));
+                }
+            }
+        }
+        // 1.6bug29: no ad label this scan -> next ad page
+        // gets a fresh fallback budget. 1.6bug31: not
+        // during the swipe animation (label flickers out
+        // for a scan, resetting the cap -> endless swipe
+        // loop fighting the pager, cf. diag stage 0-13).
+        if (now - lastNoRvSkipAt > 3000) noRvSkipStage = 0;
+        // 1.6bug32: heartbeat diag 5s -> 30s (file write
+        // churn), carrying pando counters so one diag line
+        // proves whether the data layer ever fires.
+        if (now - lastReelsLogAt > 30000) {
+            lastReelsLogAt = now;
+            diag("adblock reels scan nodes=" + nodes
+                    + " rvs=[" + rvInfo + "] no-label "
+                    + pandoStats());
         }
     }
 
@@ -1685,6 +4470,10 @@ public class InstagramHook {
         while (!stack.isEmpty() && budget[0] > 0) {
             View v = stack.pop();
             budget[0]--;
+            // 1.6bug23: hidden feed fragment subtree ate the
+            // whole budget before Reels pager was reached
+            // (diag 21:08 sweep only MainFeedRecyclerView).
+            if (v != root && v.getVisibility() != View.VISIBLE) continue;
             if (v.getClass().getName().contains("RecyclerView")) {
                 if (v instanceof ViewGroup) out.add((ViewGroup) v);
                 continue; // never descend into feed items here
@@ -1701,7 +4490,36 @@ public class InstagramHook {
     private static void scanChildSubtree(View child, int[] budget) {
         if (child == null) return;
         synchronized (collapsedContainers) {
-            if (collapsedContainers.containsKey(child)) return;
+            if (collapsedContainers.containsKey(child)) {
+                // Restored by layout after a 0-height collapse:
+                // re-collapse it and its group siblings.
+                if (child.getVisibility() == View.VISIBLE
+                        || child.getHeight() > 0) {
+                    java.util.List<View> grp = null;
+                    synchronized (collapsedGroups) {
+                        grp = collapsedGroups.get(child);
+                        if (grp == null) {
+                            for (java.util.List<View> g
+                                    : collapsedGroups.values()) {
+                                if (g != null && g.contains(child)) {
+                                    grp = g; break;
+                                }
+                            }
+                        }
+                    }
+                    if (grp != null) {
+                        for (View r : grp) collapseRow(r);
+                    } else {
+                        collapseRow(child);
+                    }
+                    if (child.getParent() instanceof View) {
+                        ((View) child.getParent()).requestLayout();
+                    }
+                    diag("adblock re-collapse restored row h="
+                            + child.getHeight());
+                }
+                return;
+            }
         }
         java.util.ArrayDeque<View> stack = new java.util.ArrayDeque<View>();
         stack.push(child);
@@ -1712,9 +4530,17 @@ public class InstagramHook {
             budget[0]--;
             String label = sponsoredSweepLabel(v);
             if (label != null) {
-                try { collapseForLabel(v, label, 0, "sweep"); }
-                catch (Throwable ignored) {}
-                return; // one sponsored label per post is enough
+                // 1.6bug32: weak CTA is not proof and must not
+                // end the scan before a sponsored/strong label
+                // later in the same row is seen.
+                if (adLabelKind(label) == 2
+                        && !isStrongAdLabel(label)) {
+                    // keep scanning
+                } else {
+                    try { collapseForLabel(v, label, 0, "sweep"); }
+                    catch (Throwable ignored) {}
+                    return; // one sponsored label per post
+                }
             }
             // test36 suggested-users promo: 为你推荐 alone is
             // also a normal post subtitle, so require 查看全部
@@ -1771,30 +4597,14 @@ public class InstagramHook {
                     return s.length() > 24 ? s.substring(0, 24) : s;
                 }
             }
+            if (media != null) {
+                String s = ThreadsVideoSave.treeString(media, "id");
+                if (s == null) s = ThreadsVideoSave.treeString(media, "code");
+                if (s != null) return s.length() > 24 ? s.substring(0, 24) : s;
+            }
         } catch (Throwable ignored) {
         }
         return "?";
-    }
-
-    // ---------- bottom-sheet overlay ----------
-
-    private static void startSheetPolling() {
-        final Handler h = new Handler(Looper.getMainLooper());
-        h.postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    scanWindows();
-                } catch (Throwable t) {
-                    logExcThrottled("scanWindows", t);
-                }
-                // test29: 200ms only while a sheet is present,
-                // else 1s (stale overlay windows must not pin
-                // the fast scan on forever).
-                int delay = sheetPresent ? 200 : 1000;
-                h.postDelayed(this, delay);
-            }
-        }, 200);
     }
 
     private static void logExcThrottled(String where, Throwable t) {
@@ -2094,356 +4904,20 @@ public class InstagramHook {
         return kept;
     }
 
-    private static void scanWindows() {
-        long scanStartedAt = System.currentTimeMillis();
-        List<View> roots = windowRoots();
-        scanCount++;
-        StringBuilder statuses = new StringBuilder();
-        boolean sheet = false;
-        for (int i = 0; i < roots.size(); i++) {
-            String st;
-            try {
-                View root = roots.get(i);
-                if (root.getVisibility() != View.VISIBLE
-                        || !root.isShown()) {
-                    st = "hidden-root";
-                } else {
-                    st = tryInject(root, scanStartedAt);
-                }
-                if (st.startsWith("overlay-present")
-                        || st.startsWith("buttons-added")
-                        || st.startsWith("sheet")) sheet = true;
-            } catch (Throwable t) {
-                logExcThrottled("tryInject root" + i, t);
-                st = "exc:" + t.getClass().getSimpleName();
-            }
-            if (statuses.length() < 600) {
-                statuses.append('[').append(i).append(' ').append(st).append(']');
-            }
-        }
-        sheetPresent = sheet;
-        long now = System.currentTimeMillis();
-        if (now - lastSummaryAt > 30000) {
-            lastSummaryAt = now;
-            diag("scan summary #" + scanCount + " windows=" + roots.size()
-                    + " " + statuses);
-        }
-    }
-
-    // Returns a short status for the periodic scan summary.
-    private static String tryInject(View root, long sheetFirstSeenAt) {
-        if (root == null) return "null-root";
-        if (treeHasTag(root, OVERLAY_TAG)) return "overlay-present";
-        List<TextView> texts = new ArrayList<TextView>();
-        collectTextViews(root, texts, new int[]{0});
-        TextView save = null, play = null, noInterest = null, report = null;
-        boolean sheetMark = false, whyMark = false;
-        StringBuilder sample = new StringBuilder();
-        for (TextView tv : texts) {
-            String s = textOf(tv);
-            if (s == null || s.isEmpty()) continue;
-            if (sample.length() < 220 && s.length() <= 24) {
-                sample.append(s).append('|');
-            }
-            if ("保存".equals(s)) save = tv;
-            else if ("播放".equals(s)) play = tv;
-            else if ("没兴趣".equals(s)) { noInterest = tv; sheetMark = true; }
-            else if ("举报".equals(s)) { report = tv; sheetMark = true; }
-            else if (s.contains("为什么你会看到这篇帖子")) { sheetMark = true; whyMark = true; }
-            else if ("有兴趣".equals(s)) sheetMark = true;
-        }
-        // test21: some Reels sheets have no 保存 tile (diag:
-        // save=false play=true mark=true, texts include
-        // 关于这条 Reels/播放/为什么你会看到这篇帖子/没兴趣/举报).
-        // Require (why/mark) + 没兴趣 + 举报; save/play optional.
-        if (!((whyMark || sheetMark) && noInterest != null && report != null)) {
-            return "no-sheet save=" + (save != null) + " play=" + (play != null)
-                    + " mark=" + sheetMark + " why=" + whyMark
-                    + " noInterest=" + (noInterest != null)
-                    + " report=" + (report != null)
-                    + " texts=" + texts.size()
-                    + " sample=" + sample;
-        }
-        if (!(root instanceof ViewGroup)) return "sheet root-not-group";
-        Context ctx = root.getContext();
-        int[] dLoc = new int[2];
-        root.getLocationInWindow(dLoc);
-        TextView boundsRef = play != null ? play
-                : (noInterest != null ? noInterest : report);
-        int[] labelB = labelBounds(root, boundsRef, dLoc);
-        int[] ancB = ancestorBounds(root, boundsRef, dLoc);
-        int labelAvail = root.getWidth() - (labelB[0] + labelB[2]) - dp(ctx, 14);
-        int ancAvail = root.getWidth() - (ancB[0] + ancB[2]) - dp(ctx, 14);
-        long now = System.currentTimeMillis();
-        boolean logSheet = now - lastSheetLogAt > 2000;
-        if (logSheet) {
-            lastSheetLogAt = now;
-            diag("sheet candidate root=" + root.getClass().getSimpleName()
-                    + " rootW=" + root.getWidth() + " rootH=" + root.getHeight()
-                    + " labelB=" + arr(labelB) + " labelAvail=" + labelAvail
-                    + " ancB=" + arr(ancB) + " ancAvail=" + ancAvail);
-        }
-        // Placement (test5, Zen red marks): lower-right blank beside
-        // the 没兴趣/举报 rows, right-aligned with margin, fully
-        // on-screen. Fallback: right-aligned column at tile top.
-        int width = dp(ctx, 120);
-        int leftInRoot = root.getWidth() - width - dp(ctx, 16);
-        int topInRoot;
-        String mode;
-        int avail = width;
-        boolean compact = false;
-        TextView anchor = noInterest != null ? noInterest : report;
-        if (anchor != null) {
-            int[] aLoc = new int[2];
-            anchor.getLocationInWindow(aLoc);
-            topInRoot = Math.max(0, aLoc[1] - dLoc[1] - dp(ctx, 8));
-            mode = "lower-right";
-        } else {
-            topInRoot = Math.max(0, labelB[1]);
-            mode = "right-fallback";
-        }
-        if (logSheet) {
-            diag("placement mode=" + mode + " left=" + leftInRoot
-                    + " top=" + topInRoot + " width=" + width
-                    + " noInterest=" + (noInterest != null)
-                    + " report=" + (report != null) + " " + layerCounts());
-        }
-
-        // Overlay views must NOT use the IG activity/root context:
-        // its theme references IG attrs (diag test3: Failed to
-        // resolve attribute 0x7f04089b in tryInject). Use the
-        // application context wrapped in a framework theme and set
-        // every color/background explicitly below.
-        Context octx;
-        try {
-            octx = safeOverlayContext(root);
-        } catch (Throwable t) {
-            logExcThrottled("overlay step safe-context", t);
-            return "overlay-failed step=safe-context";
-        }
-        LinearLayout col;
-        try {
-            col = new LinearLayout(octx);
-            col.setTag(OVERLAY_TAG);
-            col.setOrientation(LinearLayout.VERTICAL);
-            col.setBackgroundColor(Color.TRANSPARENT);
-        } catch (Throwable t) {
-            logExcThrottled("overlay step create-column", t);
-            return "overlay-failed step=create-column";
-        }
-        TextView bv;
-        try {
-            bv = makeButton(octx, "保存视频", compact);
-            bv.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View v) { onSaveClicked(true); }
-            });
-        } catch (Throwable t) {
-            logExcThrottled("overlay step create-video-button", t);
-            return "overlay-failed step=create-video-button";
-        }
-        TextView ba;
-        try {
-            ba = makeButton(octx, "保存音频", compact);
-            ba.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View v) { onSaveClicked(false); }
-            });
-        } catch (Throwable t) {
-            logExcThrottled("overlay step create-audio-button", t);
-            return "overlay-failed step=create-audio-button";
-        }
-        try {
-            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            blp.bottomMargin = dp(ctx, compact ? 6 : 8);
-            col.addView(bv, blp);
-            col.addView(ba, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        } catch (Throwable t) {
-            logExcThrottled("overlay step add-buttons-to-column", t);
-            return "overlay-failed step=add-buttons-to-column";
-        }
-
-        // Parent: nearest FrameLayout ancestor of the play label
-        // (sheet container), else the root if it is a FrameLayout,
-        // else root with generic params + setX/setY. Adding with
-        // FrameLayout.LayoutParams to a non-FrameLayout parent
-        // throws ClassCastException — a likely test2 failure mode,
-        // previously swallowed silently.
-        ViewGroup parent = frameAncestor(anchor != null ? anchor : play);
-        if (parent == null && root instanceof FrameLayout) parent = (ViewGroup) root;
-        if (parent == null) parent = (ViewGroup) root;
-        int[] pLoc = new int[2];
-        parent.getLocationInWindow(pLoc);
-        int left = leftInRoot - (pLoc[0] - dLoc[0]);
-        int top = topInRoot - (pLoc[1] - dLoc[1]);
-        try {
-            if (parent instanceof FrameLayout) {
-                FrameLayout.LayoutParams flp = new FrameLayout.LayoutParams(
-                        width, ViewGroup.LayoutParams.WRAP_CONTENT);
-                flp.gravity = Gravity.TOP | Gravity.LEFT;
-                flp.leftMargin = left;
-                flp.topMargin = top;
-                parent.addView(col, flp);
-            } else {
-                parent.addView(col, new ViewGroup.LayoutParams(
-                        width, ViewGroup.LayoutParams.WRAP_CONTENT));
-                col.setX(left);
-                col.setY(top);
-            }
-        } catch (Throwable t) {
-            logExcThrottled("overlay step add-column-to-parent", t);
-            return "overlay-failed step=add-column-to-parent";
-        }
-        try { col.bringToFront(); } catch (Throwable t) {
-            logExcThrottled("overlay step bring-to-front", t);
-        }
-        try { col.setElevation(dp(ctx, 8)); } catch (Throwable ignored) {}
-        freezeCapture(sheetFirstSeenAt);
-        diag("buttons added mode=" + mode + " avail=" + avail
-                + " compact=" + compact + " parent="
-                + parent.getClass().getSimpleName()
-                + " left=" + left + " top=" + top + " width=" + width
-                + " captureAgeMs=" + frozenCaptureAgeMs
-                + " id=" + frozenId);
-        final LinearLayout colF = col;
-        col.post(new Runnable() {
-            @Override public void run() {
-                try {
-                    int[] loc = new int[2];
-                    colF.getLocationInWindow(loc);
-                    diag("overlay laid out loc=" + loc[0] + "," + loc[1]
-                            + " w=" + colF.getWidth() + " h=" + colF.getHeight()
-                            + " vis=" + colF.getVisibility()
-                            + " shown=" + colF.isShown()
-                            + " parent=" + (colF.getParent() == null ? "null"
-                                : colF.getParent().getClass().getSimpleName()));
-                } catch (Throwable t) {
-                    diag("overlay layout check failed: " + t);
-                }
-            }
-        });
-        return "buttons-added mode=" + mode;
-    }
-
-    private static String textOf(TextView tv) {
-        try {
-            CharSequence cs = tv.getText();
-            if (cs != null && cs.length() > 0) return cs.toString().trim();
-            CharSequence cd = tv.getContentDescription();
-            if (cd != null && cd.length() > 0) return cd.toString().trim();
-        } catch (Throwable ignored) {
-        }
-        return null;
-    }
-
-    private static String arr(int[] a) {
-        return a[0] + "," + a[1] + "," + a[2] + "x" + a[3];
-    }
-
-    private static ViewGroup frameAncestor(View v) {
-        View cur = v;
-        for (int i = 0; i < 12; i++) {
-            if (!(cur.getParent() instanceof View)) return null;
-            View p = (View) cur.getParent();
-            if (p instanceof FrameLayout) return (ViewGroup) p;
-            cur = p;
-        }
-        return null;
-    }
-
-    // Label bounds {left, top, width, height} relative to root,
-    // shifted up to cover the icon area above the label.
-    private static int[] labelBounds(View root, TextView label, int[] dLoc) {
-        int[] lLoc = new int[2];
-        label.getLocationInWindow(lLoc);
-        return new int[]{lLoc[0] - dLoc[0],
-                Math.max(0, lLoc[1] - dLoc[1] - dp(root.getContext(), 44)),
-                label.getWidth(), label.getHeight()};
-    }
-
-    // Widest tile-sized ancestor bounds, else label bounds.
-    private static int[] ancestorBounds(View root, TextView label, int[] dLoc) {
-        int[] best = labelBounds(root, label, dLoc);
-        View cur = label;
-        for (int i = 0; i < 5; i++) {
-            if (!(cur.getParent() instanceof View)) break;
-            View p = (View) cur.getParent();
-            if (p.getWidth() <= 0 || p.getWidth() > root.getWidth() * 0.45f
-                    || p.getHeight() > dp(root.getContext(), 180)) break;
-            if (p.getWidth() > best[2]) {
-                int[] pLoc = new int[2];
-                p.getLocationInWindow(pLoc);
-                best = new int[]{pLoc[0] - dLoc[0], pLoc[1] - dLoc[1],
-                        p.getWidth(), p.getHeight()};
-            }
-            cur = p;
-        }
-        return best;
-    }
-
-    // Application context + framework theme only; never the IG
-    // activity theme (unresolvable IG attrs crash view creation).
     private static Context safeOverlayContext(View root) {
         Context base = appCtx;
         if (base == null && root != null && root.getContext() != null) {
             base = root.getContext().getApplicationContext();
         }
         if (base == null && root != null) base = root.getContext();
-        if (base == null) throw new IllegalStateException("no context for overlay");
+        if (base == null) throw new IllegalStateException("no context for progress");
         try {
             return new ContextThemeWrapper(base,
                     android.R.style.Theme_Material_Light_NoActionBar);
         } catch (Throwable t) {
-            diag("overlay safe-context material theme failed, fallback device-default: " + t);
+            diag("progress safe-context material theme failed, fallback device-default: " + t);
             return new ContextThemeWrapper(base,
                     android.R.style.Theme_DeviceDefault_Light);
-        }
-    }
-
-    private static TextView makeButton(Context ctx, String text, boolean compact) {
-        TextView b = new TextView(ctx);
-        b.setText(text);
-        b.setTextSize(compact ? 11f : 12.5f);
-        b.setTextColor(0xFF333333);
-        b.setHintTextColor(0xFF333333);
-        b.setHighlightColor(Color.TRANSPARENT);
-        b.setGravity(Gravity.CENTER);
-        b.setSingleLine(true);
-        if (compact) {
-            b.setPadding(dp(ctx, 4), dp(ctx, 9), dp(ctx, 4), dp(ctx, 9));
-        } else {
-            b.setPadding(dp(ctx, 12), dp(ctx, 13), dp(ctx, 12), dp(ctx, 13));
-        }
-        android.graphics.drawable.GradientDrawable bg =
-                new android.graphics.drawable.GradientDrawable();
-        bg.setColor(0xFFFFFFFF);
-        bg.setStroke(Math.max(1, dp(ctx, 1)), 0xFFE5E5E5);
-        bg.setCornerRadius(dp(ctx, 10));
-        b.setBackground(bg);
-        return b;
-    }
-
-    private static boolean treeHasTag(View v, String tag) {
-        if (v == null) return false;
-        if (tag.equals(v.getTag())) return true;
-        if (v instanceof ViewGroup) {
-            ViewGroup g = (ViewGroup) v;
-            for (int i = 0; i < g.getChildCount(); i++) {
-                if (treeHasTag(g.getChildAt(i), tag)) return true;
-            }
-        }
-        return false;
-    }
-
-    private static void collectTextViews(View v, List<TextView> out, int[] count) {
-        if (v == null || count[0] > 3000) return;
-        count[0]++;
-        if (v instanceof TextView) out.add((TextView) v);
-        if (v instanceof ViewGroup) {
-            ViewGroup g = (ViewGroup) v;
-            for (int i = 0; i < g.getChildCount(); i++) {
-                collectTextViews(g.getChildAt(i), out, count);
-            }
         }
     }
 
@@ -2474,196 +4948,346 @@ public class InstagramHook {
         if (dash == null) return false;
         String d = dash.toLowerCase(Locale.US);
         return d.contains("avc1") || d.contains("hev1")
-                || d.contains("hvc1");
+                || d.contains("hvc1") || d.contains("av01")
+                || d.contains("vp09"); // AV1/VP9 transcoded to AVC
     }
 
-    // Incomplete = identity unknown, no source at all, or (video)
-    // no progressive URL and dash has no AVC/HEVC rendition
-    // (AV1-only dash cannot be muxed on Android 10).
-    private static boolean frozenIncomplete(boolean video) {
-        if (frozenMedia == null) return true;
-        if (frozenId == null || "?".equals(frozenId)) return true;
-        boolean noUrls = frozenUrls == null || frozenUrls.isEmpty();
-        if (noUrls && frozenDash == null) return true;
-        if (video && noUrls && !dashMuxable(frozenDash)) return true;
+    // ---------- copy-link save entry (1.6bug14) ----------
+    // IG 459 funnel: X.0R8h static share-link dispatch.
+    //  A02(Activity,?,LoaderManager,?,UserSession,?,?,?,enum,
+    //      Long,Runnable,module,action,Function0,Z,Z)
+    //      feed/clips overflow + share sheet media copy;
+    //      Function0 capture holds the exact Media wrapper
+    //      (clips: X.06ym directly; feed: holder with X.06ym).
+    //  A03/A04(...,ReelItem,...,enum,...) story/highlight.
+    // Gate: share-target enum name COPY_LINK (QR_CODE etc. pass
+    // through untouched). Hook is before-only; the original
+    // copy always runs. Seed X.0R8h validated by exact shape;
+    // scan fallback via ThreadsDexScan igCopyCandidates (each
+    // shape unique in 459). Live-copy/profile-copy siblings
+    // carry no Media object and are not hooked.
+    private static String copyShapeKind(Method m) {
+        if (!Modifier.isStatic(m.getModifiers())
+                || m.getReturnType() != void.class) return null;
+        Class<?>[] p = m.getParameterTypes();
+        if (p.length < 14
+                || !"android.app.Activity".equals(p[0].getName())
+                || !"androidx.loader.app.LoaderManager".equals(p[2].getName())
+                || !"com.instagram.common.session.UserSession".equals(p[4].getName())) {
+            return null;
+        }
+        String kind = null;
+        int enumIdx = -1;
+        if (p.length == 16
+                && p[9] == Long.class && p[10] == Runnable.class
+                && p[11] == String.class && p[12] == String.class
+                && "kotlin.jvm.functions.Function0".equals(p[13].getName())
+                && p[14] == boolean.class && p[15] == boolean.class) {
+            kind = "media"; enumIdx = 8;
+        } else if (p.length == 14
+                && "com.instagram.model.reels.ReelItem".equals(p[6].getName())
+                && p[9] == Runnable.class
+                && p[10] == String.class && p[11] == String.class
+                && p[12] == boolean.class && p[13] == boolean.class) {
+            kind = "reel14"; enumIdx = 8;
+        } else if (p.length == 15
+                && "com.instagram.model.reels.ReelItem".equals(p[6].getName())
+                && p[8] == Runnable.class
+                && p[9] == String.class && p[10] == String.class
+                && p[11] == String.class && p[12] == String.class
+                && p[13] == boolean.class && p[14] == boolean.class) {
+            kind = "reel15"; enumIdx = 7;
+        }
+        if (kind == null || !p[enumIdx].isEnum()) return null;
+        Object[] consts = p[enumIdx].getEnumConstants();
+        if (consts != null) {
+            for (Object c : consts) {
+                if (c instanceof Enum
+                        && "COPY_LINK".equals(((Enum<?>) c).name())) {
+                    return kind;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static synchronized boolean hookCopyMethods(
+            Class<?> cls, java.util.List<Method> methods, String via) {
+        if (copyHookInstalled) return true;
+        StringBuilder names = new StringBuilder();
+        int installed = 0;
+        for (Method m : methods) {
+            final String kind = copyShapeKind(m);
+            if (kind == null) continue;
+            try {
+                XposedBridge.hookAllMethods(cls, m.getName(),
+                        new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(
+                                    MethodHookParam param) {
+                                try {
+                                    onCopyHook(param, kind);
+                                } catch (Throwable t) {
+                                    diag("copy hook error: " + t);
+                                }
+                            }
+                        });
+                installed++;
+                if (names.length() > 0) names.append(',');
+                names.append(m.getName()).append('/').append(kind);
+            } catch (Throwable t) {
+                diag("copy hook failed " + cls.getName() + "."
+                        + m.getName() + ": " + t);
+            }
+        }
+        if (installed > 0) {
+            copyHookInstalled = true;
+            diag("copy hook installed class=" + cls.getName()
+                    + " methods=" + names + " via=" + via);
+            return true;
+        }
+        diag("copy hook installed=0 class=" + cls.getName()
+                + " via=" + via);
         return false;
     }
 
-    // 1.4.4: re-probe the FROZEN media's own accessors
-    // (video_versions/dash/carousel/id) — same identity only,
-    // never freshest accessor media (串台 guard stays).
-    private static void probeFrozen(String where, int attempt) {
-        Object media = frozenMedia;
-        if (media == null) {
-            diag("capture retry " + where + " attempt=" + attempt
-                    + " media=null");
-            return;
+    private static boolean installCopyHookSeed() {
+        if (copyHookInstalled) return true;
+        try {
+            Class<?> cls = Class.forName("X.0R8h", false, loader);
+            java.util.List<Method> methods = new ArrayList<Method>();
+            int mediaCount = 0;
+            for (Method m : cls.getDeclaredMethods()) {
+                String kind = copyShapeKind(m);
+                if (kind != null) {
+                    methods.add(m);
+                    if ("media".equals(kind)) mediaCount++;
+                }
+            }
+            if (mediaCount != 1) {
+                diag("copy hook seed shape mediaCount=" + mediaCount
+                        + " methods=" + methods.size());
+                return false;
+            }
+            return hookCopyMethods(cls, methods, "seed");
+        } catch (Throwable t) {
+            diag("copy hook seed failed: " + t);
+            return false;
         }
-        SourceBundle probed = extractSource(media);
-        String id = mediaId(media);
-        if (id != null && !"?".equals(id)) frozenId = id;
-        if (!probed.urls.isEmpty()) {
-            frozenUrls = new ArrayList<String>(probed.urls);
-        }
-        if (probed.dashManifest != null) frozenDash = probed.dashManifest;
-        diag("capture retry " + where + " attempt=" + attempt
-                + " id=" + frozenId
-                + " urls=" + (frozenUrls == null ? 0 : frozenUrls.size())
-                + " dash=" + (frozenDash != null));
     }
 
-    private static void freezeCapture(long sheetFirstSeenAt) {
+    private static boolean installCopyHookFromScan(
+            ThreadsDexScan.Result r) {
+        if (copyHookInstalled) return true;
         try {
-            CaptureEntry pick = null;
-            long staleAgeMs = -1;
-            int historySize = 0;
-            int excludedSheetTime = 0;
-            synchronized (captureHistory) {
-                historySize = captureHistory.size();
-                for (int i = captureHistory.size() - 1; i >= 0; i--) {
-                    CaptureEntry e = captureHistory.get(i);
-                    if (e.at >= sheetFirstSeenAt) {
-                        excludedSheetTime++;
-                        continue;
-                    }
-                    if (e.media == null || e.id == null
-                            || "?".equals(e.id)) continue;
-                    long ageMs = sheetFirstSeenAt - e.at;
-                    if (ageMs > FREEZE_MAX_AGE_MS) {
-                        if (staleAgeMs < 0) staleAgeMs = ageMs;
-                        continue;
-                    }
-                    pick = e;
+            ThreadsDexScan.MethodRef mediaRef = null;
+            int mediaCount = 0;
+            for (ThreadsDexScan.MethodRef ref : r.igCopyCandidates) {
+                if ("media".equals(ref.accessorName)) {
+                    mediaRef = ref;
+                    mediaCount++;
+                }
+            }
+            diag("copy hook scan candidates="
+                    + r.igCopyCandidates.size()
+                    + " media=" + mediaCount);
+            if (mediaCount != 1 || mediaRef == null) return false;
+            Class<?> cls = Class.forName(mediaRef.className,
+                    false, loader);
+            java.util.List<Method> methods = new ArrayList<Method>();
+            for (ThreadsDexScan.MethodRef ref : r.igCopyCandidates) {
+                if (!mediaRef.className.equals(ref.className)) continue;
+                Class<?>[] params =
+                        new Class<?>[ref.paramDescs.length];
+                for (int i = 0; i < params.length; i++) {
+                    params[i] = resolveDesc(ref.paramDescs[i]);
+                }
+                Method m = cls.getDeclaredMethod(ref.methodName,
+                        params);
+                if (copyShapeKind(m) != null) methods.add(m);
+            }
+            if (methods.isEmpty()) return false;
+            return hookCopyMethods(cls, methods, "scan");
+        } catch (Throwable t) {
+            diag("copy hook scan install failed: " + t);
+            return false;
+        }
+    }
+
+    private static void onCopyHook(
+            XC_MethodHook.MethodHookParam param, String kind) {
+        Object[] args = param.args;
+        if (args == null) return;
+        int enumIdx = "reel15".equals(kind) ? 7 : 8;
+        int wantLen = "media".equals(kind) ? 16
+                : ("reel14".equals(kind) ? 14 : 15);
+        if (args.length != wantLen) return;
+        Object target = args[enumIdx];
+        if (!(target instanceof Enum)
+                || !"COPY_LINK".equals(((Enum<?>) target).name())) {
+            return; // QR code / other share targets: untouched
+        }
+        Object root = "media".equals(kind) ? args[13] : args[6];
+        String module = null;
+        if ("media".equals(kind) && args[11] instanceof String) {
+            module = (String) args[11];
+        } else if ("reel14".equals(kind)
+                && args[10] instanceof String) {
+            module = (String) args[10];
+        }
+        Object dict = resolveMediaDict(root);
+        if (dict == null) {
+            diag("copy fired but no unique Media kind=" + kind
+                    + " module=" + module + " root="
+                    + (root == null ? "null"
+                            : root.getClass().getName()));
+            return;
+        }
+        handleCopySave(dict, kind, module);
+    }
+
+    // Deterministic Media binding: shallowest unique mediaClass
+    // (XDTMediaDict) instance in the capture/ReelItem field
+    // graph. Only obfuscated X.* holders are traversed (plus
+    // the root and ReelItem); android/androidx/session/logger
+    // graphs are never entered. Ambiguity or absence refuses
+    // the save instead of guessing (no cross-post mixup).
+    private static Object resolveMediaDict(Object root) {
+        if (root == null || mediaClass == null) return null;
+        if (mediaClass.isInstance(root)) return root;
+        // ReelItem: the app's own copy code reads field A1B
+        // (459 A03); prefer it over the generic graph scan
+        // (ReelItem also carries a second Media wrapper field).
+        if ("com.instagram.model.reels.ReelItem"
+                .equals(root.getClass().getName())) {
+            try {
+                java.lang.reflect.Field f =
+                        root.getClass().getDeclaredField("A1B");
+                f.setAccessible(true);
+                Object wrapper = f.get(root);
+                Object dict = scanMediaDict(wrapper);
+                if (dict != null) return dict;
+            } catch (Throwable ignored) {}
+        }
+        return scanMediaDict(root);
+    }
+
+    private static Object scanMediaDict(Object root) {
+        if (root == null || mediaClass == null) return null;
+        if (mediaClass.isInstance(root)) return root;
+        java.util.ArrayDeque<Object[]> queue =
+                new java.util.ArrayDeque<Object[]>();
+        java.util.IdentityHashMap<Object, Boolean> seen =
+                new java.util.IdentityHashMap<Object, Boolean>();
+        queue.add(new Object[]{root, Integer.valueOf(0)});
+        seen.put(root, Boolean.TRUE);
+        java.util.List<Object> found = new ArrayList<Object>();
+        int foundDepth = -1;
+        int budget = 500;
+        while (!queue.isEmpty() && budget-- > 0) {
+            Object[] cur = queue.poll();
+            Object obj = cur[0];
+            int depth = ((Integer) cur[1]).intValue();
+            if (foundDepth >= 0 && depth > foundDepth) break;
+            if (obj != root && mediaClass.isInstance(obj)) {
+                boolean dup = false;
+                for (Object f : found) if (f == obj) dup = true;
+                if (!dup) found.add(obj);
+                foundDepth = depth;
+                continue; // never descend into the dict itself
+            }
+            if (depth >= 4 || foundDepth >= 0) continue;
+            if (obj != root && !traversableHolder(obj)) continue;
+            Class<?> c = obj.getClass();
+            while (c != null && c != Object.class) {
+                java.lang.reflect.Field[] fields;
+                try {
+                    fields = c.getDeclaredFields();
+                } catch (Throwable t) {
                     break;
                 }
-            }
-            Object media = pick == null ? null : pick.media;
-            frozenMedia = media;
-            frozenUrls = pick == null || pick.urls == null
-                    ? new ArrayList<String>()
-                    : new ArrayList<String>(pick.urls);
-            frozenDash = pick == null ? null : pick.dash;
-            frozenId = pick == null ? null : pick.id;
-            frozenAt = System.currentTimeMillis();
-            frozenCaptureAgeMs = pick == null ? -1
-                    : sheetFirstSeenAt - pick.at;
-            frozenStaleAgeMs = staleAgeMs;
-            final int gen = ++frozenGeneration;
-            diag("capture frozen source=" + (pick == null ? "none" : "history")
-                    + " ageMs=" + frozenCaptureAgeMs
-                    + " staleAgeMs=" + staleAgeMs
-                    + " id=" + frozenId + " urls=" + frozenUrls.size()
-                    + " dash=" + (frozenDash != null)
-                    + " history=" + historySize
-                    + " excludedSheetTime=" + excludedSheetTime);
-            if (media != null && frozenIncomplete(true)) {
-                // test28: candidate from feed accessors may carry
-                // no source yet; probe its own dash/video_versions
-                // now (once, at sheet open, not on scroll path).
-                try { probeFrozen("sheet", 1); }
-                catch (Throwable t) {
-                    diag("capture retry sheet failed: " + t);
+                for (java.lang.reflect.Field f : fields) {
+                    if (Modifier.isStatic(f.getModifiers())
+                            || f.getType().isPrimitive()) continue;
+                    Object v;
+                    try {
+                        f.setAccessible(true);
+                        v = f.get(obj);
+                    } catch (Throwable t) {
+                        continue;
+                    }
+                    if (v == null || v instanceof String
+                            || v instanceof Number
+                            || v instanceof Boolean
+                            || v instanceof Enum
+                            || v instanceof Class
+                            || v instanceof java.util.Collection
+                            || v instanceof java.util.Map
+                            || v.getClass().isArray()) continue;
+                    if (seen.containsKey(v)) continue;
+                    seen.put(v, Boolean.TRUE);
+                    queue.add(new Object[]{v,
+                            Integer.valueOf(depth + 1)});
                 }
+                c = c.getSuperclass();
             }
-            if (media != null && frozenIncomplete(true)) {
-                Handler h = new Handler(Looper.getMainLooper());
-                for (int attempt = 2; attempt <= 3; attempt++) {
-                    final int a = attempt;
-                    h.postDelayed(new Runnable() {
-                        @Override public void run() {
-                            if (gen != frozenGeneration) return;
-                            if (!frozenIncomplete(true)) return;
-                            try { probeFrozen("sheet", a); }
-                            catch (Throwable t) {
-                                diag("capture retry sheet failed: " + t);
-                            }
-                        }
-                    }, 500L * (attempt - 1));
-                }
-            }
-        } catch (Throwable t) {
-            diag("capture freeze failed: " + t);
         }
+        if (found.size() == 1) return found.get(0);
+        if (found.size() > 1) {
+            diag("copy media ambiguous count=" + found.size()
+                    + " depth=" + foundDepth);
+        }
+        return null;
     }
 
-    private static void onSaveClicked(final boolean video) {
-        onSaveClickedAttempt(video, 1);
+    private static boolean traversableHolder(Object obj) {
+        String n = obj.getClass().getName();
+        return n.startsWith("X.")
+                || "com.instagram.model.reels.ReelItem".equals(n);
     }
 
-    private static void onSaveClickedAttempt(final boolean video,
-            final int attempt) {
+    private static void handleCopySave(Object dict, String kind,
+            String module) {
+        String id = mediaId(dict);
+        String key = (id != null && !"?".equals(id)) ? id
+                : "obj:" + System.identityHashCode(dict);
+        SourceBundle bundle = extractSource(dict);
+        if (!bundle.hasAny()) {
+            // Photo post / no playable source: do not consume
+            // the first-copy state.
+            diag("copy fired no-source id=" + id + " kind=" + kind
+                    + " module=" + module);
+            toast("Zen：该帖子没有可保存的视频");
+            return;
+        }
         long now = System.currentTimeMillis();
-        if (frozenMedia == null) {
-            // 1.4.3: unknown identity must never fall back to the
-            // freshest accessor/ctor/network media (串台: saved a
-            // different video). Refuse outright.
-            diag("click refused: frozen id unknown frozenId=" + frozenId
-                    + " frozenAt=" + frozenAt
-                    + " staleAgeMs=" + frozenStaleAgeMs);
-            toast("Zen：点开视频播放几秒再保存");
-            return;
-        }
-        if (attempt == 1 && frozenId != null && !"?".equals(frozenId)
-                && frozenId.equals(lastSaveClickId)
-                && lastSaveClickVideo != null
-                && lastSaveClickVideo.booleanValue() == video
-                && now - lastSaveClickAt < 5000) {
-            diag("click duplicate ignored video=" + video
-                    + " id=" + frozenId
-                    + " sinceMs=" + (now - lastSaveClickAt));
-            return;
-        }
-        // 1.4.4: retry frozen accessors up to 3 attempts, 500ms
-        // apart, before refusing an occasional capture miss.
-        if (frozenIncomplete(video)) {
-            probeFrozen("click", attempt);
-        }
-        if (frozenIncomplete(video)) {
-            if (attempt < 3) {
-                lastSaveClickId = frozenId;
-                lastSaveClickVideo = Boolean.valueOf(video);
-                lastSaveClickAt = now;
-                diag("capture retry click scheduled attempt="
-                        + (attempt + 1) + " video=" + video
-                        + " id=" + frozenId);
-                new Handler(Looper.getMainLooper()).postDelayed(
-                        new Runnable() {
-                            @Override public void run() {
-                                onSaveClickedAttempt(video, attempt + 1);
-                            }
-                        }, 500);
+        boolean audio;
+        synchronized (lastCopy) {
+            long[] prev = lastCopy.get(key);
+            if (prev != null && now - prev[0] < 2000) {
+                diag("copy duplicate ignored id=" + id
+                        + " dtMs=" + (now - prev[0]));
                 return;
             }
-            diag("click refused after retries frozenId=" + frozenId
-                    + " urls=" + (frozenUrls == null ? 0 : frozenUrls.size())
-                    + " dash=" + (frozenDash != null));
-            lastSaveClickId = null;
-            toast("Zen：没捕获到当前视频，先播放几秒再试");
-            return;
+            audio = prev != null
+                    && now - prev[0] < SECOND_COPY_WINDOW_MS
+                    && prev[1] == 0;
+            lastCopy.put(key, new long[]{now, audio ? 1 : 0});
+            if (lastCopy.size() > 64) {
+                java.util.Iterator<java.util.Map.Entry<String, long[]>>
+                        it = lastCopy.entrySet().iterator();
+                while (it.hasNext()) {
+                    if (now - it.next().getValue()[0]
+                            > SECOND_COPY_WINDOW_MS) it.remove();
+                }
+            }
         }
-        Object media = frozenMedia;
-        String clickId = frozenId;
-        long age = now - frozenAt;
-        SourceBundle bundle = new SourceBundle();
-        if (frozenUrls != null) bundle.urls.addAll(frozenUrls);
-        bundle.dashManifest = frozenDash;
-        diag("click video=" + video + " captureAgeMs=" + age
-                + " dashAgeMs=" + (now - lastDashAt)
-                + " id=" + mediaId(media) + " urls=" + bundle.urls.size()
-                + " dash=" + (bundle.dashManifest != null) + " " + layerCounts()
-                + " netAgeMs=" + (now - lastNetAt)
-                + " ctorAgeMs=" + (now - lastCtorAt)
-                + " frozen=true frozenId=" + frozenId
-                + " attempt=" + attempt);
-        if (!bundle.hasAny()) {
-            toast("Zen：没捕获到当前视频，先播放几秒再试");
-            diag("click failed: no fresh capture " + layerCounts());
-            return;
-        }
-        lastSaveClickId = clickId;
-        lastSaveClickVideo = Boolean.valueOf(video);
-        lastSaveClickAt = now;
-        enqueueSave(new SaveJob(bundle, video, mediaId(media)));
+        diag("copy fired mode=" + (audio ? "audio" : "video")
+                + " id=" + id + " kind=" + kind
+                + " module=" + module
+                + " urls=" + bundle.urls.size()
+                + " dash=" + (bundle.dashManifest != null));
+        enqueueSave(new SaveJob(bundle, !audio, id));
     }
 
     private static void enqueueSave(SaveJob job) {
@@ -2700,14 +5324,14 @@ public class InstagramHook {
                 progressNote("Zen：保存" + (job.video ? "视频" : "音频") + "中…");
                 try {
                     saveSource(job.bundle, job.video, job.id);
-                    progressNote("Zen：" + (job.video ? "视频" : "音频")
-                            + "已保存 ✓");
+                    progressNote(job.video
+                            ? "✓ 视频已保存\nMovies/Instagram"
+                            : "✓ 音频已保存\nMusic/Instagram");
                 } catch (Throwable t) {
                     diag("save failed: " + t);
                     String msg = t.getMessage();
                     progressNote("Zen：保存失败"
                             + (msg == null ? "" : "：" + msg));
-                    toast("Zen：保存失败 " + msg);
                 }
             }
         } finally {
@@ -2734,6 +5358,32 @@ public class InstagramHook {
             }
             if (videoVersionsMethod != null) {
                 out.urls.addAll(urlsFromVersions(videoVersionsMethod.invoke(media)));
+            }
+            // 459 generic tree fallback (no named accessors)
+            if (out.dashManifest == null) {
+                String d = ThreadsVideoSave.treeString(media,
+                        "video_dash_manifest");
+                if (d != null && d.contains("<MPD")) out.dashManifest = d;
+            }
+            if (out.urls.isEmpty()) {
+                List<?> vv = ThreadsVideoSave.treeList(media,
+                        "video_versions");
+                if (vv != null) out.urls.addAll(urlsFromVersions(vv));
+            }
+            if (out.urls.isEmpty()) {
+                List<?> kids = ThreadsVideoSave.treeList(media,
+                        "carousel_media");
+                if (kids != null) {
+                    for (Object kid : kids) {
+                        if (kid == null) continue;
+                        SourceBundle kb = extractSource(kid);
+                        out.urls.addAll(kb.urls);
+                        if (out.dashManifest == null) {
+                            out.dashManifest = kb.dashManifest;
+                        }
+                        if (!out.urls.isEmpty()) break;
+                    }
+                }
             }
             if (out.urls.isEmpty() && carouselMethod != null) {
                 Object kids = carouselMethod.invoke(media);
@@ -2775,6 +5425,8 @@ public class InstagramHook {
     }
 
     private static String renditionUrl(Object el) {
+        String treeUrl = ThreadsVideoSave.treeString(el, "url");
+        if (treeUrl != null && treeUrl.startsWith("http")) return treeUrl;
         String fallback = null;
         try {
             for (Method m : el.getClass().getMethods()) {
@@ -2860,7 +5512,9 @@ public class InstagramHook {
                         if (mime.startsWith("video/")
                                 || codecs.startsWith("avc")
                                 || codecs.startsWith("hev")
-                                || codecs.startsWith("av01")) {
+                                || codecs.startsWith("av01")
+                                || codecs.startsWith("vp09")
+                                || codecs.startsWith("vp08")) {
                             sel.videoCount++;
                             sel.videos.add(cur);
                         } else if (mime.startsWith("audio/")
@@ -2881,11 +5535,13 @@ public class InstagramHook {
         }
         Collections.sort(sel.videos, new Comparator<DashRep>() {
             public int compare(DashRep a, DashRep b) {
-                int ra = codecRank(a), rb = codecRank(b);
-                if (ra != rb) return ra - rb;
+                // Quality-first: area wins (1080 AV1 > 720 AVC,
+                // AV1 transcoded to AVC); codec only breaks ties.
                 long pa = (long) a.width * a.height;
                 long pb = (long) b.width * b.height;
                 if (pa != pb) return pa > pb ? -1 : 1;
+                int ra = codecRank(a), rb = codecRank(b);
+                if (ra != rb) return ra - rb;
                 if (a.bandwidth != b.bandwidth)
                     return a.bandwidth > b.bandwidth ? -1 : 1;
                 return 0;
@@ -2919,16 +5575,19 @@ public class InstagramHook {
         }
     }
 
-    // Best quality first, but only within a codec the MP4 muxer
-    // can actually write: AVC/H.264 first (sample-copy, no quality
-    // loss), then HEVC, then AV1 (Android 10 muxer rejects AV1
-    // tracks, which is what failed in test6), then anything else.
+    // Codec tie-break within equal area: AVC/H.264 first
+    // (sample-copy, no quality loss), then HEVC (sample-copy),
+    // then AV1/VP9/VP8 (1.6bug15: transcoded to AVC at the same
+    // resolution via shared AvcTranscoder -- Zen's gallery cannot
+    // play a remuxed AV1 MP4, so remux is only the fallback when
+    // transcode times out/fails), then anything else.
     private static int codecRank(DashRep r) {
         String c = r.codecs == null ? "" : r.codecs;
         if (c.startsWith("avc1") || c.startsWith("avc")) return 0;
         if (c.startsWith("hev1") || c.startsWith("hvc1")
                 || c.startsWith("hev") || c.startsWith("hvc")) return 1;
-        if (c.startsWith("av01")) return 2;
+        if (c.startsWith("av01") || c.startsWith("vp09")
+                || c.startsWith("vp08")) return 2;
         return 3;
     }
 
@@ -2967,7 +5626,6 @@ public class InstagramHook {
                 try {
                     saveDashVideo(ctx, sel);
                     diag("saved video=true via dash id=" + id);
-                    toast("Zen：视频已保存到 Movies/Instagram");
                     return;
                 } catch (Throwable t) {
                     diag("dash video failed, progressive fallback urls="
@@ -2981,7 +5639,6 @@ public class InstagramHook {
             if (!video && sel.audio != null) {
                 saveDashAudio(ctx, sel);
                 diag("saved video=false via dash id=" + id);
-                toast("Zen：音频已保存到 Music/Instagram");
                 return;
             }
             diag("dash missing needed rendition, progressive fallback urls="
@@ -3002,17 +5659,9 @@ public class InstagramHook {
         File aTmp = new File(ctx.getCacheDir(), "zen_ig_dash_a_" + stamp + ".mp4");
         File loudAudio = new File(ctx.getCacheDir(), "zen_ig_dash_loud_" + stamp + ".m4a");
         File out = new File(ctx.getCacheDir(), "zen_ig_dash_out_" + stamp + ".mp4");
-        // test22: never download AV1 renditions the muxer will
-        // reject (diag: 8 AV1 attempts, bw up to 11Mbps, all fail).
-        // No AVC/HEVC in manifest -> fail fast to progressive URL.
-        java.util.List<DashRep> muxable = new ArrayList<DashRep>();
-        for (DashRep r : sel.videos) if (codecRank(r) <= 1) muxable.add(r);
-        if (muxable.isEmpty()) {
-            diag("dash no avc/hevc rendition, skip to progressive");
-            throw new Exception("dash has no avc/hevc rendition");
-        }
-        sel.videos = muxable;
-        sel.video = muxable.get(0);
+        // Quality-first: AV1/VP9 renditions kept at full
+        // resolution; 1.6bug15 transcodes them to AVC (gallery
+        // cannot play remuxed AV1), remux only as fallback.
         diag("dash selected codec=" + sel.video.codecs + " "
                 + sel.video.width + "x" + sel.video.height
                 + " bw=" + sel.video.bandwidth);
@@ -3021,7 +5670,7 @@ public class InstagramHook {
             final Exception[] dlErr = new Exception[1];
             Thread audioThread = new Thread(new Runnable() {
                 @Override public void run() {
-                    try { download(sel.audio.url, aTmp, "Zen：下载音频"); }
+                    try { download(sel.audio.url, aTmp, null); } // 1.6bug39 pill single-feed
                     catch (Exception e) { dlErr[0] = e; }
                 }
             }, "zen-ig-audio-dl");
@@ -3032,12 +5681,20 @@ public class InstagramHook {
             if (!isMp4(aTmp) || !hasTrack(aTmp, "audio/")) {
                 throw new Exception("dash audio rendition invalid");
             }
+            // Loudness is mandatory: audioForMux is the enhanced
+            // file; the original track is used only when
+            // enhancement itself fails/produces nothing.
             double gain = -1;
             File audioForMux = null;
+            String audioSource = "original(enhance-failed)";
             try {
                 gain = enhanceAudio(ctx, aTmp, loudAudio);
                 if (gain > 0 && hasTrack(loudAudio, "audio/")) {
                     audioForMux = loudAudio;
+                    audioSource = "enhanced";
+                } else {
+                    diag("dash enhance produced no usable audio"
+                            + " gain=" + gain + ", original audio mux");
                 }
             } catch (Throwable t) {
                 diag("dash loudness failed, original audio mux: " + t);
@@ -3046,7 +5703,9 @@ public class InstagramHook {
                 extractAudioTrack(aTmp, loudAudio);
                 audioForMux = loudAudio;
             }
-            diag("dash video loudness gain=" + gain);
+            diag("dash audioForMux source=" + audioSource
+                    + " gain=" + gain + " file=" + audioForMux.getName()
+                    + " size=" + audioForMux.length());
             // Try ranked renditions best-first; a codec the muxer
             // rejects (e.g. AV1 on Android 10) falls through to the
             // next representation instead of failing the whole save.
@@ -3061,18 +5720,40 @@ public class InstagramHook {
                     diag("dash video attempt " + (i + 1) + "/"
                             + attempts.size() + " " + repSummary(rep));
                     if (i > 0) download(rep.url, vTmp, "Zen：下载视频");
-                    if (!isMp4(vTmp) || !hasTrack(vTmp, "video/")) {
+                    if (!isMp4(vTmp)) {
                         throw new Exception("dash video rendition invalid");
                     }
                     if (out.exists()) out.delete();
-                    muxVideoWithAudio(vTmp, audioForMux, out);
-                    validateAv(out, true, true);
+                    String mode;
+                    if (!hasTrack(vTmp, "video/")) {
+                        // Android 10 extractor blind to vp09-in-mp4:
+                        // hand remux keeps full resolution instead of
+                        // retrying every same-codec rendition then
+                        // downgrading to progressive 720.
+                        Mp4Remux.remuxVideoWithAudio(vTmp, audioForMux, out);
+                        mode = "remux-extractor-blind";
+                    } else if (needsAvcTranscode(rep, vTmp)) {
+                        // AV1/VP9: same-resolution AVC transcode
+                        // + enhanced audio; remux fallback inside
+                        // on transcode timeout/failure.
+                        mode = transcodeOrRemux(ctx, vTmp,
+                                audioForMux, out);
+                    } else {
+                        muxVideoWithAudio(vTmp, audioForMux, out);
+                        mode = "mux";
+                    }
+                    if (!"remux-extractor-blind".equals(mode)) validateAv(out, true, true);
+                    else if (out.length() < 1024) throw new Exception("blind remux empty");
                     String ts = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
                             .format(new Date());
                     saveToGallery(ctx, out, "Instagram_" + ts + ".mp4");
                     diag("dash video saved attempt=" + (i + 1)
                             + " codec=" + rep.codecs + " " + rep.width
-                            + "x" + rep.height + " bw=" + rep.bandwidth);
+                            + "x" + rep.height + " bw=" + rep.bandwidth
+                            + " mode=" + mode
+                            + " out=" + videoInfo(out)
+                            + " audioSource=" + audioSource
+                            + " gain=" + gain);
                     return;
                 } catch (Throwable t) {
                     lastError = t instanceof Exception
@@ -3081,6 +5762,18 @@ public class InstagramHook {
                             + rep.codecs + " err=" + t);
                 }
             }
+            // Never empty-handed: save best downloaded original.
+            try {
+                if (isMp4(vTmp) && hasTrack(vTmp, "video/")) {
+                    String ts = new SimpleDateFormat("yyyyMMdd_HHmmss",
+                            Locale.US).format(new Date());
+                    saveToGallery(ctx, vTmp, "Instagram_" + ts + ".mp4");
+                    diag("dash fallback saved original video-only");
+                    return;
+                }
+            } catch (Throwable t) {
+                diag("dash original fallback failed: " + t);
+            }
             throw lastError != null ? lastError
                     : new Exception("no dash video rendition worked");
         } finally {
@@ -3088,6 +5781,147 @@ public class InstagramHook {
             aTmp.delete();
             loudAudio.delete();
             out.delete();
+        }
+    }
+
+    // Actual video mime of a downloaded file (null if unreadable).
+    private static String videoMime(File file) {
+        MediaExtractor ex = new MediaExtractor();
+        try {
+            ex.setDataSource(file.getAbsolutePath());
+            for (int i = 0; i < ex.getTrackCount(); i++) {
+                String mime = ex.getTrackFormat(i)
+                        .getString(MediaFormat.KEY_MIME);
+                if (mime != null && mime.startsWith("video/")) {
+                    return mime;
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            ex.release();
+        }
+        return null;
+    }
+
+    // One-line diag summary of a built output file.
+    private static String videoInfo(File file) {
+        MediaExtractor ex = new MediaExtractor();
+        try {
+            ex.setDataSource(file.getAbsolutePath());
+            for (int i = 0; i < ex.getTrackCount(); i++) {
+                MediaFormat f = ex.getTrackFormat(i);
+                String mime = f.getString(MediaFormat.KEY_MIME);
+                if (mime != null && mime.startsWith("video/")) {
+                    int w = f.containsKey(MediaFormat.KEY_WIDTH)
+                            ? f.getInteger(MediaFormat.KEY_WIDTH) : 0;
+                    int h = f.containsKey(MediaFormat.KEY_HEIGHT)
+                            ? f.getInteger(MediaFormat.KEY_HEIGHT) : 0;
+                    return mime + " " + w + "x" + h
+                            + " size=" + file.length();
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            ex.release();
+        }
+        return "unknown size=" + file.length();
+    }
+
+    private static long trackDurationMs(File file, String mimePrefix) {
+        MediaExtractor ex = new MediaExtractor();
+        try {
+            ex.setDataSource(file.getAbsolutePath());
+            for (int i = 0; i < ex.getTrackCount(); i++) {
+                MediaFormat f = ex.getTrackFormat(i);
+                String mime = f.getString(MediaFormat.KEY_MIME);
+                if (mime != null && mime.startsWith(mimePrefix)
+                        && f.containsKey(MediaFormat.KEY_DURATION)) {
+                    return f.getLong(MediaFormat.KEY_DURATION) / 1000;
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            ex.release();
+        }
+        return -1;
+    }
+
+    // AV1/VP9 (or any non-AVC/HEVC video) must be transcoded:
+    // the gallery cannot play it and MediaMuxer rejects the
+    // track. Decision uses the downloaded file's real mime,
+    // falling back to the manifest codec string.
+    private static boolean needsAvcTranscode(DashRep rep, File vFile) {
+        String mime = videoMime(vFile);
+        if (mime != null) {
+            return !mime.contains("avc") && !mime.contains("hevc")
+                    && !mime.contains("h265");
+        }
+        return codecRank(rep) >= 2
+                || AvcTranscoder.needsTranscode(rep.codecs);
+    }
+
+    // 1.6bug15: AV1/VP9 -> same-resolution AVC via the shared
+    // hardware transcoder (extracted from FacebookSave, stall +
+    // total-deadline timeouts included), muxed with audioForMux
+    // (the loudness-enhanced audio; original only when enhance
+    // failed). On transcode timeout/failure, remux the original
+    // video with the same audio instead -- never empty-handed.
+    // Returns the mode that produced `out`; throws only when
+    // both paths fail (caller then tries the next rendition /
+    // original fallback).
+    private static String transcodeOrRemux(Context ctx, File vFile,
+            File audioForMux, File out) throws Exception {
+        // 1.6bug18: same-area AVC rendition is already ranked
+        // first (codecRank tie-break), so reaching here means
+        // no AVC at top resolution. AV1 1080p60 software-decodes
+        // on Zen's phone (no AV1 HW decoder): stutter + A/V
+        // drift. Transcode to AVC at same resolution; remux
+        // original only on transcode timeout/failure.
+        File avc = null;
+        try {
+            avc = AvcTranscoder.transcodeToAvc(ctx, vFile, "zen_ig_avc_",
+                    new AvcTranscoder.Log() {
+                        public void log(String line) { diag(line); }
+                    },
+                    new AvcTranscoder.Progress() {
+                        // 1.6bug37: label already is
+                        // "Zen：转码视频" (double prefix
+                        // before); ETA from pct velocity,
+                        // EMA-smoothed so it does not jump.
+                        private long t0;
+                        private double etaEma = -1;
+                        public void note(int pct, String label) {
+                            long now = System.currentTimeMillis();
+                            if (t0 == 0) t0 = now;
+                            String text = label + " " + pct + "%";
+                            // Transcode pct spans 72..92.
+                            if (pct > 73 && pct < 92) {
+                                double elapsed =
+                                        (now - t0) / 1000.0;
+                                double eta = elapsed
+                                        * (92 - pct)
+                                        / Math.max(1, pct - 72);
+                                etaEma = etaEma < 0 ? eta
+                                        : etaEma * 0.7 + eta * 0.3;
+                                text += etaText(etaEma);
+                            }
+                            progressNote(text);
+                        }
+                    });
+            if (out.exists()) out.delete();
+            muxVideoWithAudio(avc, audioForMux, out);
+            validateAv(out, true, true);
+            diag("transcode-avc done out=" + videoInfo(out));
+            return "transcode-avc";
+        } catch (Throwable t) {
+            diag("transcode failed, remux original: " + t);
+            if (out.exists()) out.delete();
+            Mp4Remux.remuxVideoWithAudio(vFile, audioForMux, out);
+            validateAv(out, true, true);
+            diag("remux-original done out=" + videoInfo(out));
+            return "remux-original";
+        } finally {
+            if (avc != null) avc.delete();
         }
     }
 
@@ -3175,22 +6009,56 @@ public class InstagramHook {
                     validateAv(tmp, true, true);
                     File toSave = tmp;
                     double gain = -1;
+                    String audioSource = "original";
+                    String mode = "original";
+                    // 1.6bug15: a progressive AV1/VP9 file is just
+                    // as unplayable in the gallery as a DASH one;
+                    // transcode it the same way.
+                    boolean transcode = AvcTranscoder
+                            .needsTranscode(videoMime(tmp));
                     try {
                         loudAudio = new File(ctx.getCacheDir(),
                                 "zen_ig_loud_" + System.currentTimeMillis() + ".m4a");
                         loudVideo = new File(ctx.getCacheDir(),
                                 "zen_ig_loud_" + System.currentTimeMillis() + ".mp4");
-                        gain = enhanceAudio(ctx, tmp, loudAudio);
-                        if (gain > 0) {
+                        boolean enhanced = false;
+                        try {
+                            gain = enhanceAudio(ctx, tmp, loudAudio);
+                            enhanced = gain > 0
+                                    && hasTrack(loudAudio, "audio/");
+                        } catch (Throwable t) {
+                            diag("loudness failed: " + t);
+                        }
+                        if (enhanced) {
+                            audioSource = "enhanced";
+                        } else if (transcode) {
+                            // Original audio only on enhance
+                            // failure; still needed for the mux.
+                            extractAudioTrack(tmp, loudAudio);
+                            audioSource = "original(enhance-failed)";
+                        }
+                        diag("video audioForMux source=" + audioSource
+                                + " gain=" + gain
+                                + " transcode=" + transcode);
+                        if (transcode) {
+                            mode = transcodeOrRemux(ctx, tmp,
+                                    loudAudio, loudVideo);
+                            toSave = loudVideo;
+                        } else if (enhanced) {
                             muxVideoWithAudio(tmp, loudAudio, loudVideo);
                             validateAv(loudVideo, true, true);
+                            mode = "mux";
                             toSave = loudVideo;
                         }
                     } catch (Throwable t) {
-                        diag("loudness failed, keep original: " + t);
+                        diag("loudness/transcode failed, keep original: "
+                                + t);
                         toSave = tmp;
+                        mode = "original";
                     }
-                    diag("video loudness gain=" + gain);
+                    diag("video loudness gain=" + gain + " mode=" + mode
+                            + " audioSource=" + audioSource
+                            + " out=" + videoInfo(toSave));
                     saveToGallery(ctx, toSave, "Instagram_" + ts
                             + (urls.size() > 1 ? "_" + (i + 1) : "") + ".mp4");
                 } else {
@@ -3223,28 +6091,71 @@ public class InstagramHook {
             throw lastError != null ? lastError : new Exception("nothing saved");
         }
         diag("saved video=" + video + " count=" + done + " id=" + id);
-        toast(video ? "Zen：视频已保存到 Movies/Instagram"
-                : "Zen：音频已保存到 Music/Instagram");
+        // 1.6bug39: no success toast; pill shows 已保存.
     }
 
     // 1.4.8 progress pill (Xiaohongshu style): dark rounded,
     // bottom-center, shown immediately on click; download/encode
     // % + ETA feed it via progressNote, result stays briefly.
+    private static volatile long lastPillDiagAt;
+    private static volatile String lastProgressText;
+    private static volatile long lastProgressAt;
+
+    // 1.6bug39: ETA clamp. First tiny download chunk made
+    // speed ~bytes/s -> "还剩约27327秒". Never show absurd
+    // ETA: gate + clamp + minute format.
+    private static String etaText(double sec) {
+        if (Double.isNaN(sec) || Double.isInfinite(sec)
+                || sec > 3600) return "";
+        long v = Math.max(1, Math.min(600, Math.round(sec)));
+        if (v >= 90) return " · 还剩约" + (v / 60) + "分"
+                + (v % 60) + "秒";
+        return " · 还剩约" + v + "秒";
+    }
+
     private static void progressNote(final String text) {
+        // 1.6bug16: transcode/download fed a note per frame;
+        // each post rescanned window roots on the main thread
+        // (flash/lag). Same text or %-updates <250ms apart skip.
+        long nowMs = System.currentTimeMillis();
+        if (text.equals(lastProgressText)) return;
+        if (text.contains("%") && nowMs - lastProgressAt < 250) return;
+        lastProgressText = text;
+        lastProgressAt = nowMs;
         new Handler(Looper.getMainLooper()).post(new Runnable() {
             @Override public void run() {
                 try {
                     progressGen++;
-                    List<View> roots = windowRoots();
+                    // 1.6bug37: bug36 decorView host still
+                    // sat right over the share button. Causes:
+                    // lastActivity can be the share-sheet /
+                    // translucent activity whose decor is
+                    // narrower than the screen (centered in
+                    // that decor = right on screen), and a
+                    // pill reused from a non-FrameLayout host
+                    // kept its old LayoutParams + setX/setY
+                    // translation. Pick the widest attached
+                    // window root, always install fresh
+                    // FrameLayout params, clear translation.
                     View host = null;
-                    for (int i = roots.size() - 1; i >= 0; i--) {
-                        View r = roots.get(i);
-                        if (r instanceof ViewGroup && r.isAttachedToWindow()
-                                && r.getWidth() > 0) { host = r; break; }
+                    long bestArea = -1;
+                    for (View r : windowRoots()) {
+                        if (r instanceof ViewGroup
+                                && r.isAttachedToWindow()
+                                && r.getWidth() > 0
+                                && r.getHeight() > 0) {
+                            long area = (long) r.getWidth()
+                                    * r.getHeight();
+                            if (area > bestArea) {
+                                bestArea = area;
+                                host = r;
+                            }
+                        }
                     }
                     if (host == null && lastActivity != null
                             && lastActivity.getWindow() != null) {
-                        host = lastActivity.getWindow().getDecorView();
+                        host = lastActivity.getWindow()
+                                .getDecorView();
                     }
                     if (!(host instanceof ViewGroup)) return;
                     if (progressView == null) {
@@ -3252,7 +6163,12 @@ public class InstagramHook {
                         progressView = new TextView(octx);
                         progressView.setTextColor(Color.WHITE);
                         progressView.setTextSize(13);
-                        progressView.setSingleLine(true);
+                        progressView.setSingleLine(false);
+                        progressView.setMaxLines(2);
+                        progressView.setGravity(Gravity.CENTER);
+                        progressView.setEllipsize(
+                                android.text.TextUtils
+                                        .TruncateAt.END);
                         progressView.setPadding(dp(octx, 14), dp(octx, 8),
                                 dp(octx, 14), dp(octx, 8));
                         android.graphics.drawable.GradientDrawable bg =
@@ -3266,37 +6182,98 @@ public class InstagramHook {
                             ((ViewGroup) progressView.getParent())
                                     .removeView(progressView);
                         }
-                        if (host instanceof FrameLayout) {
-                            FrameLayout.LayoutParams lp =
-                                    new FrameLayout.LayoutParams(
-                                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                                    ViewGroup.LayoutParams.WRAP_CONTENT);
-                            lp.gravity = Gravity.BOTTOM
-                                    | Gravity.CENTER_HORIZONTAL;
-                            lp.bottomMargin = dp(host.getContext(), 96);
-                            ((ViewGroup) host).addView(progressView, lp);
-                        } else {
-                            ((ViewGroup) host).addView(progressView,
-                                    new ViewGroup.LayoutParams(
-                                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                                    ViewGroup.LayoutParams.WRAP_CONTENT));
-                        }
+                        ((ViewGroup) host).addView(progressView);
                     }
-                    progressView.setText(text);
-                    progressView.setVisibility(View.VISIBLE);
-                    progressView.bringToFront();
-                    if (!(host instanceof FrameLayout)) {
+                    progressView.setTranslationX(0f);
+                    progressView.setTranslationY(0f);
+                    if (host.getWidth() > 0) progressView.setMaxWidth(
+                            (int) (host.getWidth() * 0.86f));
+                    if (host instanceof FrameLayout) {
+                        FrameLayout.LayoutParams lp =
+                                new FrameLayout.LayoutParams(
+                                ViewGroup.LayoutParams.WRAP_CONTENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT);
+                        // 1.6bug39: top-center. Bottom pill
+                        // sat on share-sheet avatar/button
+                        // rows whatever the margin.
+                        lp.gravity = Gravity.TOP
+                                | Gravity.CENTER_HORIZONTAL;
+                        lp.topMargin = dp(host.getContext(), 112); // 1.6bug60
+                        lp.bottomMargin = 0;
+                        lp.leftMargin = 0;
+                        lp.rightMargin = 0;
+                        progressView.setLayoutParams(lp);
+                    } else {
+                        progressView.setLayoutParams(
+                                new ViewGroup.LayoutParams(
+                                ViewGroup.LayoutParams.WRAP_CONTENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT));
                         final View h = host;
                         progressView.post(new Runnable() {
                             @Override public void run() {
+                                if (progressView == null) return;
                                 progressView.setX(Math.max(0,
-                                        (h.getWidth() - progressView.getWidth()) / 2f));
-                                progressView.setY(Math.max(0, h.getHeight()
-                                        - progressView.getHeight()
-                                        - dp(h.getContext(), 96)));
+                                        (h.getWidth()
+                                                - progressView
+                                                        .getWidth())
+                                                / 2f));
+                                progressView.setY(
+                                        dp(h.getContext(), 112));
                             }
                         });
                     }
+                    if (System.currentTimeMillis()
+                            - lastPillDiagAt > 10000) {
+                        lastPillDiagAt = System.currentTimeMillis();
+                        final View fh = host;
+                        progressView.post(new Runnable() {
+                            @Override public void run() {
+                                if (progressView == null) return;
+                                diag("pill host="
+                                        + fh.getClass().getName()
+                                        + " hostW=" + fh.getWidth()
+                                        + " hostH=" + fh.getHeight()
+                                        + " pillX="
+                                        + progressView.getX()
+                                        + " pillW="
+                                        + progressView.getWidth()
+                                        + " act="
+                                        + (lastActivity == null
+                                                ? "null"
+                                                : lastActivity
+                                                        .getClass()
+                                                        .getName()));
+                            }
+                        });
+                    }
+                    // 1.6bug40: no setX correction. Gravity
+                    // already centers; setX after width change
+                    // left stale pixels (garbled overlap).
+                    progressView.setText(text);
+                    progressView.setVisibility(View.VISIBLE);
+                    progressView.bringToFront();
+                    progressView.requestLayout();
+                    progressView.invalidate();
+                    // Watchdog: if no newer note arrives in 30s
+                    // the pill removes itself (never stuck).
+                    final int gen = progressGen;
+                    new Handler(Looper.getMainLooper())
+                            .postDelayed(new Runnable() {
+                        @Override public void run() {
+                            if (gen != progressGen) return;
+                            try {
+                                if (progressView != null
+                                        && progressView.getParent()
+                                                != null) {
+                                    ((ViewGroup) progressView
+                                            .getParent())
+                                            .removeView(progressView);
+                                }
+                                progressView = null;
+                                lastProgressText = null;
+                            } catch (Throwable ignored) { }
+                        }
+                    }, 30000);
                 } catch (Throwable t) {
                     logExcThrottled("progress pill", t);
                 }
@@ -3305,20 +6282,32 @@ public class InstagramHook {
     }
 
     private static void hideProgressDelayed() {
-        final int gen = progressGen;
-        new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+        // 1.6bug16 race fix: capture the generation ON the main
+        // thread, after the final progressNote post has run.
+        // Capturing it on the save thread read the pre-note
+        // value, the note then bumped it, and the hide was
+        // discarded -> "已保存" pill never disappeared.
+        final Handler h = new Handler(Looper.getMainLooper());
+        h.post(new Runnable() {
             @Override public void run() {
-                if (gen != progressGen) return;
-                try {
-                    if (progressView != null
-                            && progressView.getParent() != null) {
-                        ((ViewGroup) progressView.getParent())
-                                .removeView(progressView);
+                final int gen = progressGen;
+                h.postDelayed(new Runnable() {
+                    @Override public void run() {
+                        if (gen != progressGen) return;
+                        try {
+                            if (progressView != null
+                                    && progressView.getParent()
+                                            != null) {
+                                ((ViewGroup) progressView.getParent())
+                                        .removeView(progressView);
+                            }
+                            progressView = null;
+                            lastProgressText = null;
+                        } catch (Throwable ignored) { }
                     }
-                    progressView = null;
-                } catch (Throwable ignored) { }
+                }, 2500);
             }
-        }, 2500);
+        });
     }
 
     private static int dp(Context ctx, float v) {
@@ -3341,7 +6330,21 @@ public class InstagramHook {
         return null;
     }
 
+    private static Toast lastToast;
+    private static String lastToastMsg;
+    private static long lastToastAt;
+
     private static void toast(final String msg) {
+        // 1.6bug39: dedupe + cancel previous. Success pill +
+        // success toast overlapped (double toast); success
+        // toasts removed at call sites, this guards rest.
+        long now = System.currentTimeMillis();
+        synchronized (InstagramHook.class) {
+            if (msg.equals(lastToastMsg)
+                    && now - lastToastAt < 4000) return;
+            lastToastMsg = msg;
+            lastToastAt = now;
+        }
         try {
             new Handler(Looper.getMainLooper()).post(new Runnable() {
                 @Override
@@ -3349,7 +6352,17 @@ public class InstagramHook {
                     try {
                         Context ctx = appContext();
                         if (ctx != null) {
-                            Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show();
+                            if (lastToast != null) {
+                                try { lastToast.cancel(); }
+                                catch (Throwable ignored) {}
+                            }
+                            Toast t = Toast.makeText(ctx, msg,
+                                    Toast.LENGTH_SHORT);
+                            t.setGravity(Gravity.TOP
+                                    | Gravity.CENTER_HORIZONTAL,
+                                    0, dp(ctx, 120));
+                            lastToast = t;
+                            t.show();
                         }
                     } catch (Throwable ignored) {
                     }
@@ -3773,6 +6786,7 @@ public class InstagramHook {
         long framesQueued = 0;
         long totalFrames = Math.max(1, totalSamples / Math.max(1, channels));
         long encodeT0 = System.currentTimeMillis();
+        double encodeEtaEma = -1; // 1.6bug37
         byte[] inChunk = new byte[16384];
         while (!outDone2) {
             if (!inDone2) {
@@ -3797,10 +6811,14 @@ public class InstagramHook {
                         if (pct >= 10) {
                             double sec = Math.max(0.2,
                                     (System.currentTimeMillis() - encodeT0) / 1000.0);
-                            long eta = pct > 0
-                                    ? Math.round(sec * (100 - pct) / pct) : 0;
+                            double etaRaw = pct > 0
+                                    ? sec * (100 - pct) / pct : 0;
+                            encodeEtaEma = encodeEtaEma < 0
+                                    ? etaRaw
+                                    : encodeEtaEma * 0.7
+                                            + etaRaw * 0.3;
                             progressNote("Zen：处理音频 " + pct
-                                    + "% · 还剩约" + Math.max(1, eta) + "秒");
+                                    + "%" + etaText(encodeEtaEma));
                         }
                     }
                 }
@@ -3891,6 +6909,14 @@ public class InstagramHook {
     // Same verified-download pattern as XHS: HTTP 200, Content-Length,
     // truncated check, 500MB cap, progress with % + ETA.
     private static void download(String url, File out, String label) throws Exception {
+        Exception last=null;
+        for(int a=0;a<3;a++){
+            try{ downloadOnce(url,out,label); return; }
+            catch(Exception e){ last=e; diag("download retry "+(a+1)+" err="+e); }
+        }
+        throw last;
+    }
+    private static void downloadOnce(String url, File out, String label) throws Exception {
         String u = url.startsWith("http://") ? "https://" + url.substring(7) : url;
         HttpURLConnection conn = (HttpURLConnection) new URL(u).openConnection();
         conn.setConnectTimeout(8000);
@@ -3906,6 +6932,7 @@ public class InstagramHook {
         long total = 0;
         long t0 = System.currentTimeMillis();
         long lastUi = 0;
+        double speedEma = -1, etaEma = -1; // 1.6bug37
         while ((n = in.read(buf)) > 0) {
             fos.write(buf, 0, n);
             total += n;
@@ -3915,11 +6942,25 @@ public class InstagramHook {
                 if (nowMs - lastUi > 250) {
                     lastUi = nowMs;
                     double sec = Math.max(0.2, (nowMs - t0) / 1000.0);
-                    double speed = total / sec;
+                    double instSpeed = total / sec;
+                    // EMA speed + ETA: raw total/sec jumped
+                    // several seconds between updates when
+                    // the CDN burst/stalled.
+                    speedEma = speedEma < 0 ? instSpeed
+                            : speedEma * 0.75 + instSpeed * 0.25;
+                    double speed = speedEma;
                     if (expected > 0) {
                         int pct = (int) (total * 100 / expected);
-                        long eta = speed > 1 ? Math.round((expected - total) / speed) : 0;
-                        progressNote(label + " " + pct + "% · 还剩约" + Math.max(1, eta) + "秒");
+                        double etaRaw = speed > 1
+                                ? (expected - total) / speed : 0;
+                        etaEma = etaEma < 0 ? etaRaw
+                                : etaEma * 0.7 + etaRaw * 0.3;
+                        // Gate: no ETA until enough bytes /
+                        // time for a sane speed estimate.
+                        String eta = (total >= 65536
+                                && sec >= 1.0 && pct >= 1)
+                                ? etaText(etaEma) : "";
+                        progressNote(label + " " + pct + "%" + eta);
                     } else {
                         progressNote(label + " 已下" + String.format(Locale.US, "%.1f", total / 1048576.0)
                                 + "MB · " + String.format(Locale.US, "%.1f", speed / 1048576.0) + "MB/s");
