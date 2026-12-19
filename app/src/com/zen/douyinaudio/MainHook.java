@@ -123,6 +123,13 @@ public class MainHook implements IXposedHookLoadPackage {
         if (!lpparam.packageName.equals(lpparam.processName)) return;
         XposedBridge.log(TAG + "loaded into process " + lpparam.processName);
         hookProgressPill();
+        // 1.7bug1: feed ad + live-recommendation filter,
+        // isolated in DouyinAdHook; save logic below untouched.
+        try {
+            DouyinAdHook.init(lpparam);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "douyin ad init failed: " + t);
+        }
         // 1.6: share-panel 保存视频 button removed (帮上热门 restored);
         // Douyin uses copy-once-video / copy-again-audio like the
         // other apps. Decision is service-side in Saver.runCopy.
