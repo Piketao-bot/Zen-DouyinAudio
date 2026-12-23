@@ -249,6 +249,9 @@ final class XSave {
             v.put(MediaStore.Audio.Media.MIME_TYPE, "audio/mp4");
             v.put(MediaStore.Audio.Media.RELATIVE_PATH,
                     Environment.DIRECTORY_MUSIC + "/X");
+            v.put(MediaStore.MediaColumns.DATE_TAKEN, System.currentTimeMillis());
+            v.put(MediaStore.MediaColumns.DATE_ADDED, System.currentTimeMillis()/1000);
+            v.put(MediaStore.MediaColumns.DATE_MODIFIED, System.currentTimeMillis()/1000);
             Uri uri = r.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, v);
             if (uri != null) {
                 OutputStream os = r.openOutputStream(uri);
@@ -497,6 +500,9 @@ final class XSave {
                 v.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4");
                 v.put(MediaStore.Video.Media.RELATIVE_PATH,
                         Environment.DIRECTORY_MOVIES + "/X");
+                v.put(MediaStore.MediaColumns.DATE_TAKEN, System.currentTimeMillis());
+                v.put(MediaStore.MediaColumns.DATE_ADDED, System.currentTimeMillis()/1000);
+                v.put(MediaStore.MediaColumns.DATE_MODIFIED, System.currentTimeMillis()/1000);
                 Uri uri = r.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, v);
                 if (uri != null) {
                     OutputStream os = r.openOutputStream(uri);

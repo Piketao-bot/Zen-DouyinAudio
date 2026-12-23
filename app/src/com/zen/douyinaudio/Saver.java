@@ -774,6 +774,9 @@ public final class Saver {
             v.put(MediaStore.MediaColumns.DISPLAY_NAME, tryName);
             v.put(MediaStore.MediaColumns.MIME_TYPE, mime);
             v.put(MediaStore.MediaColumns.RELATIVE_PATH, relPath);
+            v.put(MediaStore.MediaColumns.DATE_TAKEN, System.currentTimeMillis());
+            v.put(MediaStore.MediaColumns.DATE_ADDED, System.currentTimeMillis()/1000);
+            v.put(MediaStore.MediaColumns.DATE_MODIFIED, System.currentTimeMillis()/1000);
             v.put(MediaStore.MediaColumns.IS_PENDING, 1);
             Uri uri = null;
             try { uri = r.insert(collection, v); }

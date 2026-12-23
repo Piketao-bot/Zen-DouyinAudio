@@ -2580,6 +2580,9 @@ public class ThreadsVideoSave {
             cv.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
             cv.put(MediaStore.MediaColumns.MIME_TYPE, "audio/mp4");
             cv.put(MediaStore.MediaColumns.RELATIVE_PATH, REL_DIR_AUDIO);
+            cv.put(MediaStore.MediaColumns.DATE_TAKEN, System.currentTimeMillis());
+            cv.put(MediaStore.MediaColumns.DATE_ADDED, System.currentTimeMillis()/1000);
+            cv.put(MediaStore.MediaColumns.DATE_MODIFIED, System.currentTimeMillis()/1000);
             ContentResolver cr = ctx.getContentResolver();
             Uri item = cr.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, cv);
             if (item == null) {
@@ -2679,6 +2682,9 @@ public class ThreadsVideoSave {
             cv.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
             cv.put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4");
             cv.put(MediaStore.MediaColumns.RELATIVE_PATH, REL_DIR);
+            cv.put(MediaStore.MediaColumns.DATE_TAKEN, System.currentTimeMillis());
+            cv.put(MediaStore.MediaColumns.DATE_ADDED, System.currentTimeMillis()/1000);
+            cv.put(MediaStore.MediaColumns.DATE_MODIFIED, System.currentTimeMillis()/1000);
             ContentResolver cr = ctx.getContentResolver();
             Uri item = cr.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, cv);
             if (item == null) {

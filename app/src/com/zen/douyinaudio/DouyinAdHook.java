@@ -43,7 +43,7 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 // error leaves the original list alone.
 public final class DouyinAdHook {
     private static final String TAG = "DyAd: ";
-    private static final String VER = "1.7";
+    private static final String VER = "1.7fix1";
 
     private static Field fIsAd;
     private static Field fRawAd;
@@ -192,10 +192,27 @@ public final class DouyinAdHook {
         diag("ad/live filter installed ver=" + VER);
     }
 
+    // 1.7fix1 (2026-12-23): Zen's feed went slow / would not
+    // refresh with scope on, normal with scope off, and diag
+    // showed zero ad/live drop lines. Cause: getter hooks ran
+    // filterList on every getItems() call, reflection-scanning
+    // the whole list each time even when nothing dropped.
+    // Cache the verdict by list identity + size so repeat
+    // getter calls on the same list are O(1).
+    private static final java.util.Map<List<?>, Object[]> filterCache =
+            java.util.Collections.synchronizedMap(
+                    new java.util.WeakHashMap<List<?>, Object[]>());
+    private static final Object NO_DROP = new Object();
+
     // Returns a filtered copy, or null when nothing drops
     // (caller keeps the original list untouched).
     private static List<?> filterList(List<?> list) {
         if (!reflectReady || list == null || list.isEmpty()) return null;
+        int size = list.size();
+        Object[] hit = filterCache.get(list);
+        if (hit != null && ((Integer) hit[0]).intValue() == size) {
+            return hit[1] == NO_DROP ? null : (List<?>) hit[1];
+        }
         ArrayList<Object> out = null;
         for (int i = 0; i < list.size(); i++) {
             Object item = list.get(i);
@@ -212,6 +229,8 @@ public final class DouyinAdHook {
             }
         }
         if (out != null) diagCounts();
+        filterCache.put(list, new Object[]{Integer.valueOf(size),
+                out == null ? NO_DROP : out});
         return out;
     }
 
@@ -266,7 +285,7 @@ public final class DouyinAdHook {
         // First drop proves the filter runs; then sparse
         // heartbeats so diag stays readable.
         int total = droppedAd.get() + droppedLive.get();
-        if (!firstDiagDone) {
+        if (!firstDiagDone || total <= 3) {
             firstDiagDone = true;
             diag("ad/live first drop ver=" + VER
                     + " seen=" + seen.get()
