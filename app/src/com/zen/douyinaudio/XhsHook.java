@@ -168,7 +168,7 @@ public final class XhsHook {
         });
     }
 
-    // ---------- save-progress overlay (live ETA text) ----------
+    // ---------- save-progress overlay (live percent text) ----------
 
     private static volatile View lastPanelWindow;
     private static TextView progressView;
@@ -1229,7 +1229,7 @@ public final class XhsHook {
                     if (expected > 0) {
                         int pct = (int) (total * 100 / expected);
                         long eta = speed > 1 ? Math.round((expected - total) / speed) : 0;
-                        updateProgress(label + " " + pct + "% · 还剩约" + Math.max(1, eta) + "秒");
+                        updateProgress(label + " " + pct + "%");
                     } else {
                         updateProgress(label + " 已下" + String.format(Locale.US, "%.1f", total / 1048576.0)
                                 + "MB · " + String.format(Locale.US, "%.1f", speed / 1048576.0) + "MB/s");

@@ -120,7 +120,7 @@
 // MediaStore Video collection, Movies/Threads, filename
 // Threads_<shortcode>_<ts>.mp4 (shortcode from the copied post URL;
 // _2 retry on insert-null, same ROM quirk as XHS), progress pill
-// delayed ~1.2s (appears only if still running) with % + ETA in the
+// delayed ~1.2s (appears only if still running) with % only in the
 // download phase, success toast. Since v3.42 the saved video also
 // gets the Douyin/XHS loudness lift on its audio track (original
 // video track copied, never re-encoded; any failure or no-lift
@@ -2536,7 +2536,7 @@ public class ThreadsVideoSave {
                             long eta = pct > 0
                                     ? Math.round(sec * (100 - pct) / pct) : 0;
                             updateProgress("Zen：处理音频 " + pct
-                                    + "% · 还剩约" + Math.max(1, eta) + "秒");
+                                    + "%");
                         }
                     }
                 }
@@ -2615,7 +2615,7 @@ public class ThreadsVideoSave {
     }
 
     // Same verified-download pattern as XHS: HTTP 200, Content-Length,
-    // truncated check, 500MB cap, progress with % + ETA.
+    // truncated check, 500MB cap, progress with % only.
     private static void download(String url, File out, String label) throws Exception {
         String u = url.startsWith("http://") ? "https://" + url.substring(7) : url;
         HttpURLConnection conn = (HttpURLConnection) new URL(u).openConnection();
@@ -2645,7 +2645,7 @@ public class ThreadsVideoSave {
                     if (expected > 0) {
                         int pct = (int) (total * 100 / expected);
                         long eta = speed > 1 ? Math.round((expected - total) / speed) : 0;
-                        updateProgress(label + " " + pct + "% · 还剩约" + Math.max(1, eta) + "秒");
+                        updateProgress(label + " " + pct + "%");
                     } else {
                         updateProgress(label + " 已下" + String.format(Locale.US, "%.1f", total / 1048576.0)
                                 + "MB · " + String.format(Locale.US, "%.1f", speed / 1048576.0) + "MB/s");

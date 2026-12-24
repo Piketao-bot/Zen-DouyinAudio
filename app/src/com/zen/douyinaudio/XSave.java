@@ -33,7 +33,7 @@ final class XSave {
             "/status/(\\d+)(?:/video/(\\d+))?");
 
     // 1.6bug45: Zen wants REMAINING seconds, not elapsed count-up.
-    // Download shows real % + 还剩约N秒 (ETA). Stages without a
+    // Download shows real % only (no ETA, Zen 2026-12-24). Stages without a
     // measurable total (resolve / loudness) show no fake seconds.
     private static volatile String dlLabel = "下载";
     private static void startTicker(final String label) {

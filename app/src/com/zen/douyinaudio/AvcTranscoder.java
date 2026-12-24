@@ -291,6 +291,8 @@ final class AvcTranscoder {
         int outTrack = -1;
         long frames = 0, lastPts = -1, firstPts = -1;
         int lastPct = -1;
+        long lastNoteMs = 0;
+        long copyNs = 0;
         long lastProgress = System.currentTimeMillis();
         long t0 = lastProgress;
         try {
@@ -368,9 +370,17 @@ final class AvcTranscoder {
                         }
                     }
                 }
-                // Drain one decoder frame -> encoder.
-                if (!decDone) {
-                    int oidx = decoder.dequeueOutputBuffer(info, 5000);
+                // Drain decoder frames -> encoder. 1.7fix4:
+                // drain every ready frame per round (was one
+                // frame/round, serializing SW decode behind
+                // encoder polling); first wait blocks 5ms,
+                // the rest are non-blocking.
+                boolean firstDrain = true;
+                while (!decDone) {
+                    int oidx = decoder.dequeueOutputBuffer(info,
+                            firstDrain ? 5000 : 0);
+                    firstDrain = false;
+                    if (oidx < 0) break;
                     if (oidx >= 0) {
                         boolean eos = (info.flags
                                 & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
@@ -404,8 +414,10 @@ final class AvcTranscoder {
                                     }
                                 }
                             }
+                            long copyT0 = System.nanoTime();
                             int qsize = fillEncoderInput(encoder, eidx,
                                     img, width, height, colorFormat);
+                            copyNs += System.nanoTime() - copyT0;
                             encoder.queueInputBuffer(eidx, 0, qsize,
                                     pts, 0);
                             frames++;
@@ -422,8 +434,16 @@ final class AvcTranscoder {
                                 pct = 72 + (int) Math.min(20,
                                         20 * pts / durUs);
                             }
-                            if (pct != lastPct) {
+                            // 1.7fix4: heartbeat note at
+                            // least 1/s even when pct is
+                            // unchanged, so caller progress can
+                            // count down instead of freezing
+                            // (90% sat ~1min in Zen's clip).
+                            long nowMs = System.currentTimeMillis();
+                            if (pct != lastPct
+                                    || nowMs - lastNoteMs >= 1000) {
                                 lastPct = pct;
+                                lastNoteMs = nowMs;
                                 note(progress, pct,
                                         "Zen：转码视频");
                             }
@@ -480,9 +500,10 @@ final class AvcTranscoder {
             throw new Exception("transcode produced no video frames="
                     + frames);
         }
-        log.log("transcode done frames=" + frames + " size="
-                + out.length() + " inMs="
-                + (System.currentTimeMillis() - t0));
+        log.log("transcode done ver=1.7fix5 frames=" + frames
+                + " size=" + out.length() + " inMs="
+                + (System.currentTimeMillis() - t0)
+                + " copyMs=" + (copyNs / 1000000L));
         note(progress, 93, "Zen：转码完成");
         return out;
     }
@@ -564,15 +585,18 @@ final class AvcTranscoder {
                 buf.put(src);
             }
         } else {
+            byte[] yRow = new byte[width];
+            ByteBuffer src = yp.getBuffer();
             for (int y = 0; y < height; y++) {
-                ByteBuffer src = yp.getBuffer();
                 int row = yp.getRowStride() * (crop.top + y)
                         + yp.getPixelStride() * crop.left;
                 for (int x = 0; x < width; x++) {
-                    buf.put(y < ch && x < cw
-                            ? src.get(row + x * yp.getPixelStride())
-                            : (byte) 16);
+                    int pos = row + x * yp.getPixelStride();
+                    yRow[x] = (y < ch && x < cw
+                            && pos < src.capacity())
+                            ? src.get(pos) : (byte) 16;
                 }
+                buf.put(yRow);
             }
         }
         int uvW = width / 2, uvH = height / 2;
@@ -598,13 +622,23 @@ final class AvcTranscoder {
                 }
             }
             if (!nv12) {
-                // Rewind any partial NV12 copy, then per-pixel.
+                // 1.7fix4: rewind any partial NV12 copy, then
+                // byte[] row interleave. Per-pixel
+                // ByteBuffer.get chromaAt() was ~0.5M method
+                // calls/frame at 1080p when decoder output
+                // is planar (the SW AV1 case).
                 buf.position(width * height);
+                byte[] uRow = new byte[uvW];
+                byte[] vRow = new byte[uvW];
+                byte[] uvRow = new byte[width];
                 for (int y = 0; y < uvH; y++) {
+                    readChromaRow(planes[1], crop, y, uvW, cw, ch, uRow);
+                    readChromaRow(planes[2], crop, y, uvW, cw, ch, vRow);
                     for (int x = 0; x < uvW; x++) {
-                        buf.put(chromaAt(planes[1], crop, x, y, cw, ch));
-                        buf.put(chromaAt(planes[2], crop, x, y, cw, ch));
+                        uvRow[x * 2] = uRow[x];
+                        uvRow[x * 2 + 1] = vRow[x];
                     }
+                    buf.put(uvRow);
                 }
             }
         } else { // Planar I420
@@ -621,15 +655,40 @@ final class AvcTranscoder {
                         buf.put(src);
                     }
                 } else {
+                    byte[] cRow = new byte[uvW];
                     for (int y = 0; y < uvH; y++) {
-                        for (int x = 0; x < uvW; x++) {
-                            buf.put(chromaAt(cp, crop, x, y, cw, ch));
-                        }
+                        readChromaRow(cp, crop, y, uvW, cw, ch, cRow);
+                        buf.put(cRow);
                     }
                 }
             }
         }
         return width * height * 3 / 2;
+    }
+    // Bulk-read one chroma row into out[0..uvW).
+    private static void readChromaRow(Image.Plane plane,
+            android.graphics.Rect crop, int y, int uvW,
+            int cw, int ch, byte[] out) {
+        if (y >= ch / 2) {
+            java.util.Arrays.fill(out, (byte) 128);
+            return;
+        }
+        ByteBuffer src = plane.getBuffer().duplicate();
+        int ps = plane.getPixelStride();
+        int base = plane.getRowStride() * (crop.top / 2 + y)
+                + ps * (crop.left / 2);
+        int n = Math.min(uvW, cw / 2);
+        if (ps == 1 && base + n <= src.capacity()) {
+            src.position(base);
+            src.get(out, 0, n);
+        } else {
+            for (int x = 0; x < n; x++) {
+                int pos = base + x * ps;
+                out[x] = pos < src.capacity()
+                        ? src.get(pos) : (byte) 128;
+            }
+        }
+        for (int x = n; x < uvW; x++) out[x] = (byte) 128;
     }
     private static byte chromaAt(Image.Plane plane,
             android.graphics.Rect crop, int x, int y, int cw, int ch) {

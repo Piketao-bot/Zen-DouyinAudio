@@ -866,7 +866,7 @@ final class XHook {
 
     // 1.6bug44: progress pill (Zen request). X save runs in-process
     // (bug42) so the pill can hang on the current activity decor:
-    // top-center dark pill, % + ETA fed from XSave, result stays
+    // top-center dark pill, % only fed from XSave, result stays
     // briefly, watchdog removes it if notes stop.
     private static volatile java.lang.ref.WeakReference<android.app.Activity> lastAct;
     private static TextView progressView;
@@ -887,10 +887,9 @@ final class XHook {
     }
 
     static String etaText(double sec) {
-        if (Double.isNaN(sec) || Double.isInfinite(sec) || sec > 3600) return "";
-        long v = Math.max(1, Math.min(600, Math.round(sec)));
-        if (v >= 90) return " \u00b7 \u8fd8\u5269\u7ea6" + (v / 60) + "\u5206" + (v % 60) + "\u79d2";
-        return " \u00b7 \u8fd8\u5269\u7ea6" + v + "\u79d2";
+        // 1.7fix5: Zen rule 2026-12-24, pill shows
+        // percent only, no remaining-seconds ETA.
+        return "";
     }
 
     static void progressNote(final String text) {

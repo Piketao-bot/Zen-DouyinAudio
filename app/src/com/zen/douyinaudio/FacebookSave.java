@@ -216,7 +216,7 @@ final class FacebookSave {
 
     // ---- overall monotonic progress (test7): one 0-99 scale for
     // probe/download/loudness/mux, never resets per candidate,
-    // ETA omitted when it would be absurd.
+    // 1.7fix5: percent only, no ETA (Zen 2026-12-24).
     private static volatile int progFloor;
     private static volatile long progLastUi;
     private static void beginProgress() {
@@ -231,9 +231,6 @@ final class FacebookSave {
         if (pct == progFloor && now - progLastUi < 250) return;
         progFloor = pct; progLastUi = now;
         String text = label + " " + pct + "%";
-        if (etaSec > 0 && etaSec <= 600) {
-            text += " · 还剩约" + etaSec + "秒";
-        }
         if (Progress != null) Progress.note(text);
     }
 

@@ -92,10 +92,9 @@ public final class Saver {
     }
 
     private static String etaText(double sec) {
-        if (Double.isNaN(sec) || Double.isInfinite(sec) || sec > 3600) return "";
-        long v = Math.max(1, Math.min(600, Math.round(sec)));
-        if (v >= 90) return " \u00b7 \u8fd8\u5269\u7ea6" + (v / 60) + "\u5206" + (v % 60) + "\u79d2";
-        return " \u00b7 \u8fd8\u5269\u7ea6" + v + "\u79d2";
+        // 1.7fix5: Zen rule 2026-12-24, pill shows
+        // percent only, no remaining-seconds ETA.
+        return "";
     }
 
     private static EnhanceProgress enhanceProgress(final Context ctx) {
@@ -1204,7 +1203,7 @@ public final class Saver {
     }
 
     // 1.6bug56: download % + remaining seconds on the pill
-    // (EMA speed, gated like X/Kuaishou so no absurd ETAs).
+    // (EMA speed; ETA display removed 1.7fix5).
     private static void download(Context ctx, String url, File out,
             String label) throws Exception {
         HttpURLConnection c = open(url, 8000, 60000);

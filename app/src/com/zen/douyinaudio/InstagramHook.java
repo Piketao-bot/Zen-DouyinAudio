@@ -176,6 +176,55 @@ public class InstagramHook {
     private static volatile boolean adToastShown;
     // test13: WeakHashMap instead of setTag(int,...) — generateViewId()
     // is not an application-specific resource id and throws.
+
+    // 1.7fix18: long-caption ad tail (Zen 12-24 06:19
+    // Vantix ad: actions + multi-line caption stayed,
+    // header/media collapsed). Caption row height >400
+    // hit the "second tall row = next post media" break
+    // in both initial expand and tail-extend. A long
+    // caption row carries >=40 chars of sentence text
+    // and no header markers (avatar cd / more-actions
+    // cd); a normal media row's overlay text is short.
+    // Only ever consulted inside a proven ad group
+    // after its actions row, so normal captions (no
+    // proven group) are never eaten.
+    private static boolean isLongCaptionRow(View row) {
+        try {
+            int h = row.getHeight();
+            if (h <= 400 || h > 1400) return false;
+            int textLen = 0;
+            java.util.ArrayDeque<View> stack =
+                    new java.util.ArrayDeque<View>();
+            stack.push(row);
+            int budget = 200;
+            while (!stack.isEmpty() && budget-- > 0) {
+                View v = stack.pop();
+                CharSequence cd = v.getContentDescription();
+                if (cd != null) {
+                    String t = cd.toString();
+                    if (t.contains("\u7684\u5934\u50cf")
+                            || t.contains("\u66f4\u591a\u64cd\u4f5c"))
+                        return false;
+                }
+                String t = null;
+                if (v instanceof TextView) {
+                    CharSequence cs = ((TextView) v).getText();
+                    if (cs != null) t = cs.toString().trim();
+                }
+                if (t == null || t.isEmpty()) t = reflectedText(v);
+                if (t != null) textLen += t.trim().length();
+                if (v instanceof ViewGroup) {
+                    ViewGroup g = (ViewGroup) v;
+                    for (int i = g.getChildCount() - 1; i >= 0; i--)
+                        stack.push(g.getChildAt(i));
+                }
+            }
+            return textLen >= 40;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     private static final java.util.WeakHashMap<View, CollapsedState> collapsedContainers =
             new java.util.WeakHashMap<View, CollapsedState>();
     private static final java.util.WeakHashMap<View, View> adLabelContainers =
@@ -186,7 +235,23 @@ public class InstagramHook {
     private static final java.util.WeakHashMap<View, java.util.List<View>>
             collapsedGroups =
             new java.util.WeakHashMap<View, java.util.List<View>>();
+    // 1.7fix25: proven-ad state recorded at collapse
+    // time. Diag 12-24 06:41:52 header/media/CTA each
+    // collapsed as single-row groups, then tail-probe
+    // proven=false: Litho clears label texts in
+    // collapsed rows, so re-scanning subtreeHasAdKind
+    // in extendCollapsedTail loses proof and the
+    // orphan gate never even probes.
+    private static final java.util.WeakHashMap<java.util.List<View>, Boolean>
+            provenGroups =
+            new java.util.WeakHashMap<java.util.List<View>, Boolean>();
+    private static final java.util.WeakHashMap<java.util.List<View>, Boolean>
+            orphanProbeLogged =
+            new java.util.WeakHashMap<java.util.List<View>, Boolean>();
     // 1.6bug41: rows with a layout guard installed (below).
+    private static final java.util.WeakHashMap<View, Boolean>
+            recycleProbeLogged =
+            new java.util.WeakHashMap<View, Boolean>();
     private static final java.util.WeakHashMap<View, Boolean>
             collapseGuardInstalled =
             new java.util.WeakHashMap<View, Boolean>();
@@ -227,17 +292,19 @@ public class InstagramHook {
 
     private static final class CollapsedState {
         int height;
+        int measuredHeight; // 1.7fix17: lp.height is WRAP_CONTENT(-2) for RV rows
         int visibility;
         boolean hasParams;
         float alpha = 1f;
         int marginTop, marginBottom, marginLeft, marginRight;
         int padTop, padBottom, padLeft, padRight;
+        int minHeight;
     }
 
     public static void init(XC_LoadPackage.LoadPackageParam lpparam) {
         loader = lpparam.classLoader;
-        log("init instagram 1.6bug38 copy-link save + adblock sweep"
-                + " clips observe-only + crash diag");
+        log("init instagram 1.7fix45 copy-link save + adblock sweep"
+                + " clips/midcard block + ad-field probe");
         installCrashDiag();
         // test18 cold start: sponsored labels can be bound from cache
         // before dex discovery finishes, so install the setText hook
@@ -248,8 +315,10 @@ public class InstagramHook {
         // Boundary NETEGO hooks and bind prehide stay disabled
         // (lag/flash); sweep never restores collapsed rows.
         installViewLabelAdBlock();
+        installBindAdBlock(); // 1.7fix25 restore-only
         installPandoAdFilter();
         installClipsAdBlockSeed();
+        installMidcardBlock();
         installUserTouchGuard();
         startColdStartSweep();
         // 1.6bug11: start discovery at init, not Application
@@ -269,7 +338,7 @@ public class InstagramHook {
                                         : h.getClass().getName();
                             } catch (Throwable ignored) {
                             }
-                            diag("diag file init: hook loaded, Download/ZenInstagramDiag.txt"
+                            diag("diag file init: hook loaded ver=1.7fix45, Download/ZenInstagramDiag.txt"
                                     + " crashHandler=" + crashHandler);
                             startDiscovery();
                         }
@@ -406,13 +475,50 @@ public class InstagramHook {
     // additionally arrive via ClipsSponsoredContent
     // injection, not the organic tree list at all; see
     // installClipsAdBlockSeed below.
+    // 1.7fix3 (2026-12-24): Zen leaked a label-less Reels
+    // ad (wellspringw1sp copper-bull, 04:37); diag showed
+    // pando adSeen=0, clips fetch blocked, inject never
+    // fired, reels scan no-label. Dex audit of XDTMediaDict
+    // (X.09am, classes.dex): its field-name switch carries
+    // many more ad-only fields than bug37 used. Added
+    // below only fields whose name is ad/commercial-only
+    // (null/false on organic): paid-partnership/affiliate
+    // bools (their labels are already kind-1 hides) and
+    // ad_* info objects. Ambiguous fields stay OUT:
+    // commerciality_status, moment_ads_type,
+    // boosted_status, sponsor_tags, product_tags,
+    // has_non_bim_ads, should_request_ads (probe-only,
+    // see probeCurrentMediaAdFields).
     private static final String[] PANDO_BOOL_PROOF =
             {"is_ad", "is_sponsored", "injected",
              "boosted_by_sponsor",
-             "is_currently_promoting_by_sponsor"};
+             "is_currently_promoting_by_sponsor",
+             "is_paid_partnership", "is_affiliate_post"};
     private static final String[] PANDO_OBJ_PROOF =
             {"ad_metadata", "ad_tag", "ctm_ads_info",
-             "multi_ads_info", "ad_preview_config"};
+             "multi_ads_info", "ad_preview_config",
+             "ad_action", "ad_disclaimer_info",
+             "ad_intent_aware_ads_info",
+             "ad_product_destination", "ad_request_id",
+             "ads_navigation_delay_info",
+             "iaa_single_ad_format_info",
+             "lead_gen_card_info",
+             "leadgen_question_card_info",
+             "offsite_lead_ads_info",
+             "prefetched_ads_cache_info",
+             "related_ads_pivots_media_info",
+             "revshare_media_ads_info",
+             "ig_ads_iab_screenshot_data_list",
+             "affiliate_info",
+             "branded_content_project_metadata",
+             // 1.7fix3: Threads cross-promo card in feed
+             // (Zen 04:53, header Threads + joined-count);
+             // dex: THREADS_IN_FEED_UNIT unit +
+             // threads_in_feed_unit dict field, null organic.
+             "threads_in_feed_unit",
+             "threads_in_feed_unit_muse",
+             "ig_muse_threads_in_feed_unit",
+             "ig_threads_in_end_of_feed_unit"};
     private static final java.util.concurrent.atomic.AtomicInteger
             pandoProofBool = new java.util.concurrent.atomic.AtomicInteger();
     private static final java.util.concurrent.atomic.AtomicInteger
@@ -446,7 +552,8 @@ public class InstagramHook {
                 + " clipsInjectWouldBlock=" + clipsInjectBlocked.get()
                 + " clipsFetchWouldBlock=" + clipsFetchBlocked.get()
                 + " viewSkipRv=" + viewSkipRv.get()
-                + " viewSkipSwipe=" + viewSkipSwipe.get();
+                + " viewSkipSwipe=" + viewSkipSwipe.get()
+                + " midcardBlocked=" + midcardBlocked.get();
     }
 
     // Validated (int)->boolean / (int)->Object accessors of
@@ -661,6 +768,72 @@ public class InstagramHook {
         return null;
     }
 
+    
+    // 1.7fix38 data-layer probe: view collapse is safe-mode
+    // (normal posts intact, ad media leaks). Before any
+    // data-layer removal, prove which proof fields actually
+    // hit on feed list elements and whether organic elements
+    // ever carry them. Probe only: log, never remove here.
+    private static final java.util.concurrent.atomic.AtomicInteger
+            pandoProbeLogged =
+            new java.util.concurrent.atomic.AtomicInteger();
+    private static final java.util.concurrent.atomic.AtomicInteger
+            pandoProbeElements =
+            new java.util.concurrent.atomic.AtomicInteger();
+    private static final java.util.concurrent.atomic.AtomicInteger
+            pandoProbeHits =
+            new java.util.concurrent.atomic.AtomicInteger();
+
+    private static String adFieldsSetOf(Object el) {
+        StringBuilder set = new StringBuilder();
+        try {
+            if (treeJniClass != null && treeJniClass.isInstance(el)) {
+                for (String f : PANDO_BOOL_PROOF)
+                    if (treeBoolField(el, f)) {
+                        if (set.length() > 0) set.append(',');
+                        set.append(f).append("=true");
+                    }
+                if (treeValueMethod != null)
+                    for (String f : PANDO_OBJ_PROOF) {
+                        try {
+                            if (treeValueMethod.invoke(el, f,
+                                    treeJniClass) != null) {
+                                if (set.length() > 0) set.append(',');
+                                set.append(f);
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                return set.toString();
+            }
+            for (java.lang.reflect.Method m : dictAccessors(el, true))
+                for (String f : PANDO_BOOL_PROOF) {
+                    try {
+                        if (Boolean.TRUE.equals(m.invoke(el,
+                                Integer.valueOf(f.hashCode())))) {
+                            if (set.length() > 0) set.append(',');
+                            set.append(f).append("=true");
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            for (java.lang.reflect.Method m : dictAccessors(el, false))
+                for (String f : PANDO_OBJ_PROOF) {
+                    try {
+                        Object v = m.invoke(el,
+                                Integer.valueOf(f.hashCode()));
+                        if (v != null && !(v instanceof String)
+                                && !(v instanceof Number)
+                                && !(v instanceof Boolean)
+                                && !(v instanceof java.util.Collection)
+                                && !(v instanceof java.util.Map)) {
+                            if (set.length() > 0) set.append(',');
+                            set.append(f);
+                        }
+                    } catch (Throwable ignored) {}
+                }
+        } catch (Throwable ignored) {}
+        return set.toString();
+    }
+
     private static void installPandoAdFilter() {
         if (pandoFilterInstalled) return;
         try {
@@ -765,6 +938,36 @@ public class InstagramHook {
                                     Object o = list.get(i);
                                     int kind = o == null ? 0
                                             : adElementKind(o, 0);
+                                    if (o != null && PROBE_MODE) {
+                                        pandoProbeElements
+                                                .incrementAndGet();
+                                        String set = kind != 0
+                                                ? adFieldsSetOf(o) : "";
+                                        if (kind != 0)
+                                            pandoProbeHits
+                                                    .incrementAndGet();
+                                        int pl = pandoProbeLogged.get();
+                                        if ((kind != 0 || pl < 30)
+                                                && pl < 200
+                                                && pandoProbeLogged
+                                                    .incrementAndGet()
+                                                    <= 200)
+                                            diag("adblock pando-probe"
+                                                + " ver=1.7fix45 field="
+                                                + pandoFieldArg(param)
+                                                + " method=" + name
+                                                + " idx=" + i
+                                                + "/" + size
+                                                + " el=" + o.getClass()
+                                                        .getName()
+                                                + " kind=" + kind
+                                                + " fields=[" + set
+                                                + "] elems="
+                                                + pandoProbeElements
+                                                        .get()
+                                                + " hits="
+                                                + pandoProbeHits.get());
+                                    }
                                     if (kind != 0) {
                                         removed++;
                                         pandoAdSeen.incrementAndGet();
@@ -1059,6 +1262,135 @@ public class InstagramHook {
         }
         diag("adblock clips seed installed hooks=" + hooked
                 + " observe-only");
+    }
+
+    // 1.7fix3: second injection path found in 459 dex --
+    // ClipsMidcardInjector (X.0SOZ, classes14.dex) FtW(I,I)V
+    // carries maybeInsertCachedMidcard / insertMidcard
+    // purge strings; cached midcards bypass the fetcher
+    // and the X.0COn/X.0CZp injectors (diag 12-24:
+    // clipsFetchBlocked grew, clipsInjectWouldBlock=0,
+    // ad still shown). FtW is void, so skipping it in
+    // beforeHook is a safe no-insert. Shape-gated:
+    // exact class + FtW(I,I)V or nothing installs.
+    private static final java.util.concurrent.atomic.AtomicInteger
+            midcardBlocked =
+            new java.util.concurrent.atomic.AtomicInteger();
+    private static volatile boolean midcardInstalled;
+
+    private static synchronized void installMidcardBlock() {
+        if (midcardInstalled) return;
+        midcardInstalled = true;
+        try {
+            Class<?> cls = Class.forName("X.0SOZ", false, loader);
+            Method ftw = null;
+            for (Method m : cls.getDeclaredMethods()) {
+                if (shapeIs(m, "FtW", 2, void.class)
+                        && m.getParameterTypes()[0] == int.class
+                        && m.getParameterTypes()[1] == int.class)
+                    ftw = m;
+            }
+            if (ftw == null) {
+                diag("adblock midcard seed shape miss X.0SOZ");
+                return;
+            }
+            XposedBridge.hookAllMethods(cls, "FtW",
+                    new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(
+                        MethodHookParam param) {
+                    try {
+                        if (param.args == null
+                                || param.args.length != 2) return;
+                        int n = midcardBlocked.incrementAndGet();
+                        param.setResult(null);
+                        if (n <= 5 || n % 20 == 0)
+                            diag("adblock midcard blocked #"
+                                    + n + " " + pandoStats());
+                    } catch (Throwable ignored) {}
+                }
+            });
+            diag("adblock midcard seed installed X.0SOZ FtW");
+        } catch (Throwable t) {
+            diag("adblock midcard seed failed: " + t);
+        }
+    }
+
+    // 1.7fix3 probe: the leaked ad carried no label and
+    // never passed pando/injector, so which ad fields the
+    // current Reels media actually carries is unproven.
+    // On the 30s reels heartbeat, if the captured media
+    // changed, log which candidate ad fields are set on
+    // it (proof + ambiguous probe-only fields). Identity
+    // cached: same media never re-probed, no list rescan.
+    private static final String[] PROBE_BOOL_FIELDS =
+            {"injected", "boosted_by_sponsor",
+             "is_currently_promoting_by_sponsor",
+             "is_paid_partnership", "is_affiliate_post",
+             "is_affiliate_commission_eligible",
+             "has_non_bim_ads", "should_request_ads",
+             "ad_is_igwww_prod"};
+    private static final String[] PROBE_OBJ_FIELDS =
+            {"ad_metadata", "ad_tag", "ctm_ads_info",
+             "multi_ads_info", "ad_preview_config",
+             "ad_action", "ad_disclaimer_info",
+             "ad_intent_aware_ads_info",
+             "ad_product_destination", "ad_request_id",
+             "ads_navigation_delay_info",
+             "iaa_single_ad_format_info",
+             "lead_gen_card_info",
+             "leadgen_question_card_info",
+             "offsite_lead_ads_info",
+             "prefetched_ads_cache_info",
+             "related_ads_pivots_media_info",
+             "revshare_media_ads_info",
+             "ig_ads_iab_screenshot_data_list",
+             "affiliate_info",
+             "branded_content_project_metadata",
+             "commerciality_status", "moment_ads_type",
+             "boosted_status", "boosted_post_id",
+             "sponsor_tags", "product_tags",
+             "ad_created_time", "last_ad_position",
+             "server_gap_to_last_ad"};
+    private static volatile Object lastProbedMedia;
+
+    private static void probeCurrentMediaAdFields() {
+        try {
+            Object media = lastMedia;
+            if (media == null || media == lastProbedMedia)
+                return;
+            lastProbedMedia = media;
+            StringBuilder set = new StringBuilder();
+            for (Method m : dictAccessors(media, true)) {
+                for (String f : PROBE_BOOL_FIELDS) {
+                    try {
+                        if (Boolean.TRUE.equals(m.invoke(media,
+                                Integer.valueOf(f.hashCode())))) {
+                            if (set.length() > 0) set.append(',');
+                            set.append(f).append("=true");
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            }
+            for (Method m : dictAccessors(media, false)) {
+                for (String f : PROBE_OBJ_FIELDS) {
+                    try {
+                        Object v = m.invoke(media,
+                                Integer.valueOf(f.hashCode()));
+                        if (v != null) {
+                            if (set.length() > 0) set.append(',');
+                            set.append(f).append('=')
+                               .append(v.getClass().getSimpleName());
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            }
+            diag("adblock probe ver=1.7fix45 media="
+                    + media.getClass().getName()
+                    + " id=" + mediaId(media)
+                    + " adFieldsSet=["
+                    + (set.length() == 0 ? "none" : set)
+                    + "]");
+        } catch (Throwable ignored) {}
     }
 
     // 1.6bug38 crash diag: bug37's IG crash left no stack
@@ -1924,7 +2256,15 @@ public class InstagramHook {
                 || t.startsWith("Ad·")
                 || t.regionMatches(true, 0, "Sponsored", 0, 9)
                 || t.regionMatches(true, 0, "Paid partnership", 0, 16)
-                || t.regionMatches(true, 0, "In paid partnership", 0, 19))
+                || t.regionMatches(true, 0, "In paid partnership", 0, 19)
+                // 1.7fix13: ad feedback card (Binance ad,
+                // Zen 2026-12-24) -- the unit had no header
+                // or IG CTA row at all, media row + this
+                // card only; 立即交易 was burned into the
+                // video creative, not a view. Exact card
+                // texts only; collapse walks UP to the
+                // media row (see collapseForLabelInner).
+                || isAdFeedbackLabel(t))
             return 1;
         if (t.equals("获取应用") || t.equals("立即安装")
                 || t.equals("安装应用") || t.equals("使用应用")
@@ -1946,6 +2286,12 @@ public class InstagramHook {
                 || t.equals("立即下单") || t.equals("立即开始")
                 || t.equals("立即开始吧") || t.equals("联系我们")
                 || t.equals("获取报价") || t.equals("立即试用")
+                // 1.7fix13: finance/game CTA bars missing
+                // from the table (Binance 立即交易 class);
+                // exact button text only, captions that
+                // merely contain the words never match.
+                || t.equals("立即交易") || t.equals("立即开户")
+                || t.equals("立即体验") || t.equals("立即领取")
                 || t.equals("查看菜单") || t.equals("获取路线")
                 || t.equals("打开链接")
                 || t.equals("发送 WhatsApp 消息")
@@ -1978,12 +2324,119 @@ public class InstagramHook {
                 || t.equalsIgnoreCase("See menu")
                 || t.equalsIgnoreCase("Get directions")
                 || t.equalsIgnoreCase("Try now")
+                || t.equalsIgnoreCase("Trade now")
+                || t.equalsIgnoreCase("Claim now")
                 || t.equalsIgnoreCase("Claim offer")
                 || t.equalsIgnoreCase("Register now")) return 2;
-        if (t.equals("为你精选")
-                || t.equalsIgnoreCase("Suggested for you")
-                || t.equalsIgnoreCase("Suggested")) return 3;
+        // 1.7fix9: suggested posts are NOT blocked any
+        // more (Zen 2026-12-24 推荐别拦了, reversing fix7).
+        // 为你推荐/为你精选/Suggested return 0 here; the
+        // grid-ad evidence check reads those texts
+        // directly instead of via kind 3.
+        // 1.7fix3: Threads cross-promo subtitle, exact
+        // shape only; collapse additionally requires an
+        // exact "Threads" header in the same container, so
+        // a normal caption with this wording is safe.
+        if (isThreadsJoinedLabel(t)) return 3;
+        // 1.7fix8: facebook cross-promo PYMK card header
+        // subtitle exact 可能认识 (Zen 2026-12-24);
+        // collapse additionally requires 打开应用 or
+        // 查看主页 in the same container (see gate in
+        // collapseForLabelInner), so a normal caption
+        // with this wording is safe.
+        if (t.equals("可能认识")
+                || t.equalsIgnoreCase("People you may know"))
+            return 3;
         return 0;
+    }
+
+    // 1.7fix13: exact ad-feedback card texts. This card
+    // is generated by IG only under an ad, so it is
+    // kind-1 proof; a normal caption cannot be exactly
+    // this question/subtitle.
+    private static boolean isAdFeedbackLabel(String t) {
+        if (t == null) return false;
+        return t.equals("你对这条广告有兴趣吗？")
+                || t.equals("你对这条广告有兴趣吗?")
+                || t.equals("你对这条广告有兴趣吗")
+                || t.equals("帮助我们向你展示适当广告。")
+                || t.equals("帮助我们向你展示适当广告")
+                || t.equalsIgnoreCase(
+                        "Are you interested in this ad?")
+                || t.equalsIgnoreCase(
+                        "Help us show you relevant ads.")
+                || t.equalsIgnoreCase(
+                        "Help us show you relevant ads");
+    }
+
+    private static boolean isThreadsJoinedLabel(String t) {
+        if (t == null) return false;
+        return t.matches("^.+和其他\\s*\\d+\\s*人已加入$")
+                || t.matches("(?i)^.+ and \\d+ others? (have )?joined( Threads)?$");
+    }
+
+    private static boolean subtreeHasExactText(View root,
+            String want) {
+        try {
+            java.util.ArrayDeque<View> stack =
+                    new java.util.ArrayDeque<View>();
+            stack.push(root);
+            int budget = 300;
+            while (!stack.isEmpty() && budget-- > 0) {
+                View v = stack.pop();
+                if (viewHasExactText(v, want)) return true;
+                if (v instanceof ViewGroup) {
+                    ViewGroup g = (ViewGroup) v;
+                    for (int i = g.getChildCount() - 1; i >= 0; i--)
+                        stack.push(g.getChildAt(i));
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    // Header may sit in a sibling row of the same card:
+    // climb from the label to (not past) the RecyclerView
+    // child and search that subtree for exact "Threads".
+    private static boolean threadsHeaderNear(View label,
+            View container) {
+        try {
+            View scope = container;
+            for (int i = 0; i < 8; i++) {
+                if (subtreeHasExactText(scope, "Threads"))
+                    return true;
+                View parent = scope.getParent() instanceof View
+                        ? (View) scope.getParent() : null;
+                if (parent == null || parent.getClass().getName()
+                        .contains("RecyclerView")) break;
+                scope = parent;
+            }
+            return subtreeHasExactText(scope, "Threads");
+        } catch (Throwable ignored) { return false; }
+    }
+
+    // 1.7fix8: PYMK companion gate, same climb as
+    // threadsHeaderNear: 打开应用 sits in the header
+    // row, 查看主页 on the user cards below.
+    private static boolean pymkCompanionNear(View label,
+            View container) {
+        try {
+            View scope = container;
+            for (int i = 0; i < 8; i++) {
+                if (subtreeHasExactText(scope, "打开应用")
+                        || subtreeHasExactText(scope, "查看主页")
+                        || subtreeHasExactText(scope, "Open app")
+                        || subtreeHasExactText(scope, "View profile"))
+                    return true;
+                View parent = scope.getParent() instanceof View
+                        ? (View) scope.getParent() : null;
+                if (parent == null || parent.getClass().getName()
+                        .contains("RecyclerView")) break;
+                scope = parent;
+            }
+            return subtreeHasExactText(scope, "打开应用")
+                    || subtreeHasExactText(scope, "查看主页");
+        } catch (Throwable ignored) { return false; }
     }
 
     private static boolean isSponsoredLabel(CharSequence text) {
@@ -2145,7 +2598,7 @@ public class InstagramHook {
     // collapse the header row immediately and expand to sibling
     // body rows on pre-draw once attached/laid out.
     private static synchronized void installBindAdBlock() {
-        if (true) return; // test30 disabled: bind prehide off
+        // 1.7fix25: restore-only bind hook (no prehide collapse)
         if (bindHookInstalled) return;
         bindHookInstalled = true;
         String[] candidates = {
@@ -2169,6 +2622,8 @@ public class InstagramHook {
                                     holder.getClass().getField("itemView");
                             Object iv = f.get(holder);
                             if (iv instanceof View) {
+                                probeRvBindCalls.incrementAndGet();
+                                feedProbe(param.thisObject, (View) iv, position);
                                 onBindItemView(param.thisObject, (View) iv, position);
                             }
                         } catch (Throwable ignored) {}
@@ -2185,8 +2640,18 @@ public class InstagramHook {
     // 1.4.3: discover adapter via MainFeedRecyclerView.getAdapter()
     // during sweep, hook onBindViewHolder/bindViewHolder in its
     // hierarchy (most-derived onBindViewHolder preferred).
+    private static final java.util.WeakHashMap<ViewGroup, String>
+            bindDiscoveryDone =
+            new java.util.WeakHashMap<ViewGroup, String>();
+
     private static void discoverBindHook(ViewGroup rv) {
         try {
+            // 1.7fix45: reflective getAdapter walk every
+            // 300ms sweep per RV; once this RV's adapter
+            // class is hooked, never rediscover for it.
+            synchronized (bindDiscoveryDone) {
+                if (bindDiscoveryDone.containsKey(rv)) return;
+            }
             Object adapter = null;
             for (Class<?> c = rv.getClass(); c != null; c = c.getSuperclass()) {
                 try {
@@ -2198,10 +2663,31 @@ public class InstagramHook {
             }
             if (adapter == null) return;
             String adapterName = adapter.getClass().getName();
-            if (bindHookedClasses.contains(adapterName)) return;
-            Method onBind = null, bind = null;
+            if (bindHookedClasses.contains(adapterName)) {
+                synchronized (bindDiscoveryDone) {
+                    bindDiscoveryDone.put(rv, adapterName);
+                }
+                return;
+            }
+            Method onBind = null, bind = null, getView = null;
             for (Class<?> c = adapter.getClass(); c != null; c = c.getSuperclass()) {
                 for (Method m : c.getDeclaredMethods()) {
+                    // 1.7fix38: IG459 feed adapter X.02xg is a
+                    // ListAdapter (dex: 02xg->0109->0107->08i0),
+                    // not RecyclerView.Adapter. Real bind is
+                    // X.08i0.getView(int,View,ViewGroup):View.
+                    if ("getView".equals(m.getName()) && getView == null
+                            && m.getParameterTypes().length == 3
+                            && m.getParameterTypes()[0] == int.class
+                            && View.class.isAssignableFrom(
+                                    m.getParameterTypes()[1])
+                            && ViewGroup.class.isAssignableFrom(
+                                    m.getParameterTypes()[2])
+                            && View.class.isAssignableFrom(
+                                    m.getReturnType())) {
+                        getView = m;
+                        continue;
+                    }
                     if (m.getParameterTypes().length != 2) continue;
                     if (m.getParameterTypes()[1] != int.class) continue;
                     if (Modifier.isStatic(m.getModifiers())) continue;
@@ -2213,9 +2699,13 @@ public class InstagramHook {
                     }
                 }
             }
-            final Method target = onBind != null ? onBind : bind;
+            final Method target = onBind != null ? onBind
+                    : (bind != null ? bind : getView);
             if (target == null) {
                 bindHookedClasses.add(adapterName);
+                synchronized (bindDiscoveryDone) {
+                    bindDiscoveryDone.put(rv, adapterName);
+                }
                 diag("adblock bind hook no method adapter=" + adapterName);
                 return;
             }
@@ -2223,6 +2713,20 @@ public class InstagramHook {
             XposedBridge.hookAllMethods(target.getDeclaringClass(), target.getName(), new XC_MethodHook() {
                 @Override protected void afterHookedMethod(MethodHookParam param) {
                     try {
+                        // 1.7fix38 getView path: result is
+                        // the bound row, arg0 is position.
+                        if (param.args.length == 3
+                                && param.args[0] instanceof Integer
+                                && param.getResult() instanceof View) {
+                            probeGetViewCalls.incrementAndGet();
+                            feedProbe(param.thisObject,
+                                    (View) param.getResult(),
+                                    (Integer) param.args[0]);
+                            onBindItemView(param.thisObject,
+                                    (View) param.getResult(),
+                                    (Integer) param.args[0]);
+                            return;
+                        }
                         if (param.args.length != 2
                                 || !(param.args[1] instanceof Integer)) return;
                         Object holder = param.args[0];
@@ -2238,18 +2742,1235 @@ public class InstagramHook {
                             } catch (NoSuchFieldException e) { /* walk up */ }
                         }
                         if (iv instanceof View) {
+                            feedProbe(param.thisObject, (View) iv,
+                                    position);
                             onBindItemView(param.thisObject, (View) iv, position);
                         }
                     } catch (Throwable ignored) {}
                 }
             });
             bindHookedClasses.add(adapterName);
+            synchronized (bindDiscoveryDone) {
+                bindDiscoveryDone.put(rv, adapterName);
+            }
             diag("adblock bind hook installed class=" + adapterName
                     + " method=" + target.getName()
                     + " declared=" + target.getDeclaringClass().getName());
         } catch (Throwable t) {
             diag("adblock bind discovery failed: " + t);
         }
+    }
+
+    // 1.7fix38 feed-unit probe: pando-probe proved feed ads
+    // do not carry proof fields on Pando list elements
+    // (30 elems, kind=0, hits=0). Next entry: adapter
+    // getView position -> getItem(position) model, correlated
+    // with the row's own sponsored label as ground truth.
+    // Probe only: log item class, proof kind/fields, and
+    // ad/feed-named fields; never delete or collapse here.
+    // 1.7fix45 PRODUCTION: key grouping proven on device
+    // (fix38 diag keyCollapsed=14, ads gone). Probe and
+    // heartbeat logging OFF: feed-probe 44 + heartbeat 23
+    // + pando-probe 30 diag broadcasts in one short diag,
+    // each a main-thread label/component scan. Flip to
+    // true only for a future diagnostic build.
+    private static final boolean PROBE_MODE = false;
+    private static final java.util.concurrent.atomic.AtomicInteger
+            feedProbeLogged =
+            new java.util.concurrent.atomic.AtomicInteger();
+    private static final java.util.concurrent.atomic.AtomicInteger
+            feedProbeBinds =
+            new java.util.concurrent.atomic.AtomicInteger();
+    // 1.7fix38 trigger counters. fix30 diag: getView hook
+    // installed, feed-probe zero rows. Dex: X.08i0.getView
+    // is PUBLIC FINAL, no override, so feed rows are never
+    // bound through getView (RV/Litho binds internally;
+    // X.02xg is only a ListAdapter wrapper). Probe also
+    // runs from sweep; heartbeat proves which path fires.
+    private static final java.util.concurrent.atomic.AtomicInteger
+            probeGetViewCalls =
+            new java.util.concurrent.atomic.AtomicInteger();
+    private static final java.util.concurrent.atomic.AtomicInteger
+            probeRvBindCalls =
+            new java.util.concurrent.atomic.AtomicInteger();
+    private static final java.util.concurrent.atomic.AtomicInteger
+            probeSweepRows =
+            new java.util.concurrent.atomic.AtomicInteger();
+    private static volatile long probeHeartbeatAt;
+    private static volatile boolean feedProbeErrorLogged;
+
+    private static void probeHeartbeat() {
+        if (!PROBE_MODE) return;
+        long now = System.currentTimeMillis();
+        if (now - probeHeartbeatAt < 5000) return;
+        probeHeartbeatAt = now;
+        diag("adblock probe-heartbeat ver=1.7fix45 getView="
+                + probeGetViewCalls.get()
+                + " rvBind=" + probeRvBindCalls.get()
+                + " sweepRows=" + probeSweepRows.get()
+                + " feedProbeBinds=" + feedProbeBinds.get()
+                + " feedProbeLogged=" + feedProbeLogged.get()
+                + " labeledLogged=" + feedProbeLabeledLogged.get()
+                + " unlabeledLogged="
+                + feedProbeUnlabeledLogged.get()
+                + " keyIds=" + provenAdMediaIds.size()
+                + " keyCollapsed=" + keyCollapsedTotal.get()
+                + " keyRestored=" + keyRestoredTotal.get());
+    }
+
+    private static final java.util.Set<String> feedProbeAdaptersSeen =
+            java.util.Collections.synchronizedSet(
+                    new java.util.HashSet<String>());
+    // 1.7fix38: probe every surface Zen scrolls (home feed,
+    // post detail, Reels, profile...), caps per surface so
+    // one surface cannot starve the others.
+    private static final java.util.Map<String,
+            java.util.concurrent.atomic.AtomicInteger>
+            feedProbeBindsBySurface =
+            new java.util.concurrent.ConcurrentHashMap<String,
+                    java.util.concurrent.atomic.AtomicInteger>();
+    private static final java.util.Map<String,
+            java.util.concurrent.atomic.AtomicInteger>
+            feedProbeLoggedBySurface =
+            new java.util.concurrent.ConcurrentHashMap<String,
+                    java.util.concurrent.atomic.AtomicInteger>();
+    // 1.7fix38: labeled (sponsored) rows get their own
+    // generous cap per surface so unlabeled sampling can
+    // never starve them (fix32 diag: logged=80 cap full,
+    // comp probe got zero new rows). Unlabeled = sample.
+    private static final java.util.Map<String,
+            java.util.concurrent.atomic.AtomicInteger>
+            feedProbeLabeledBySurface =
+            new java.util.concurrent.ConcurrentHashMap<String,
+                    java.util.concurrent.atomic.AtomicInteger>();
+    private static final java.util.Map<String,
+            java.util.concurrent.atomic.AtomicInteger>
+            feedProbeUnlabeledBySurface =
+            new java.util.concurrent.ConcurrentHashMap<String,
+                    java.util.concurrent.atomic.AtomicInteger>();
+    private static final java.util.concurrent.atomic.AtomicInteger
+            feedProbeLabeledLogged =
+            new java.util.concurrent.atomic.AtomicInteger();
+    private static final java.util.concurrent.atomic.AtomicInteger
+            feedProbeUnlabeledLogged =
+            new java.util.concurrent.atomic.AtomicInteger();
+    // Dedup: sweep re-probes the same visible rows every
+    // round; identical surface+label+height+comp rows log
+    // once. Bounded set, cleared when full.
+    private static final java.util.Set<String> feedProbeSeen =
+            java.util.Collections.synchronizedSet(
+                    new java.util.HashSet<String>());
+
+    private static java.util.concurrent.atomic.AtomicInteger
+            probeCounter(java.util.Map<String,
+                    java.util.concurrent.atomic.AtomicInteger> m,
+                    String key) {
+        java.util.concurrent.atomic.AtomicInteger c = m.get(key);
+        if (c == null) {
+            c = new java.util.concurrent.atomic.AtomicInteger();
+            java.util.concurrent.atomic.AtomicInteger prev =
+                    m.putIfAbsent(key, c);
+            if (prev != null) c = prev;
+        }
+        return c;
+    }
+
+    // Surface from ancestor RV class/id + activity class.
+    // Returns {surface, rvClass, rvId, activityClass}.
+    private static String[] probeSurface(View itemView) {
+        String rvClass = "none", rvId = "none";
+        StringBuilder chain = new StringBuilder();
+        View v = itemView;
+        int depth = 0;
+        while (v != null && depth++ < 40) {
+            String cn = v.getClass().getName();
+            chain.append(' ').append(cn.toLowerCase());
+            if ("none".equals(rvClass)
+                    && cn.contains("RecyclerView")) {
+                rvClass = cn;
+                try {
+                    if (v.getId() != View.NO_ID)
+                        rvId = v.getResources()
+                                .getResourceEntryName(v.getId());
+                } catch (Throwable ignored) {}
+            }
+            android.view.ViewParent par = v.getParent();
+            v = par instanceof View ? (View) par : null;
+        }
+        String act = "none";
+        try {
+            android.content.Context ctx = itemView.getContext();
+            while (ctx instanceof android.content.ContextWrapper
+                    && !(ctx instanceof android.app.Activity))
+                ctx = ((android.content.ContextWrapper) ctx)
+                        .getBaseContext();
+            if (ctx != null) act = ctx.getClass().getName();
+        } catch (Throwable ignored) {}
+        String hay = (chain + " " + rvId + " " + act).toLowerCase();
+        String surface;
+        if (hay.contains("mainfeed")) surface = "feed";
+        else if (hay.contains("clips") || hay.contains("reel"))
+            surface = "reels";
+        else if (hay.contains("profile")) surface = "profile";
+        else if (hay.contains("comment")) surface = "comments";
+        else if (hay.contains("explore") || hay.contains("search"))
+            surface = "explore";
+        else if (hay.contains("direct")) surface = "direct";
+        else if (hay.contains("media") || hay.contains("detail"))
+            surface = "reels"; // 1.7fix38 post tap = Reels
+        else surface = "other";
+        return new String[]{surface, rvClass, rvId, act};
+    }
+
+    private static String feedRowLabel(View itemView) {
+        java.util.ArrayDeque<View> stack =
+                new java.util.ArrayDeque<View>();
+        stack.push(itemView);
+        int budget = 200;
+        while (!stack.isEmpty() && budget-- > 0) {
+            View v = stack.pop();
+            String label = sponsoredSweepLabel(v);
+            if (label != null && !(adLabelKind(label) == 2
+                    && !isStrongAdLabel(label)))
+                return label;
+            if (v instanceof ViewGroup) {
+                ViewGroup g = (ViewGroup) v;
+                for (int i = g.getChildCount() - 1; i >= 0; i--)
+                    stack.push(g.getChildAt(i));
+            }
+        }
+        return null;
+    }
+
+    // 1.7fix38 component probe: fix31 diag sweepRows=823
+    // logged=80 but ad rows pos=-1 item=null (Litho binder:
+    // getChildAdapterPosition=-1, getItem(-1)=null), adapter
+    // lists A02:List[4]X.04zJ etc. do not map to rows.
+    // IG459 dex: LithoView A00/A01=ComponentTree,
+    // A02=X.0Vcl component. Walk row LithoViews, dump
+    // component/tree object classes + their object fields
+    // with ad-proof kind, vs sponsored label ground truth.
+    private static String probeObjFields(Object o, int depth) {
+        StringBuilder sb = new StringBuilder();
+        if (o == null) return "null";
+        sb.append(o.getClass().getName());
+        int k = adElementKind(o, 0);
+        if (k != 0) sb.append("/kind").append(k)
+                .append('[').append(adFieldsSetOf(o)).append(']');
+        if (depth <= 0) return sb.toString();
+        sb.append('{');
+        int n = 0;
+        for (Class<?> c = o.getClass(); c != null
+                && !c.getName().startsWith("java.")
+                && !c.getName().startsWith("android.");
+                c = c.getSuperclass()) {
+            for (java.lang.reflect.Field f : c.getDeclaredFields()) {
+                if (java.lang.reflect.Modifier.isStatic(
+                        f.getModifiers())) continue;
+                if (f.getType().isPrimitive()) continue;
+                try {
+                    f.setAccessible(true);
+                    Object v = f.get(o);
+                    if (v == null) continue;
+                    if (n++ > 0) sb.append(' ');
+                    sb.append(f.getName()).append('=');
+                    if (v instanceof String || v instanceof Number
+                            || v instanceof Boolean) {
+                        String s = String.valueOf(v);
+                        sb.append(s.length() > 40
+                                ? s.substring(0, 40) : s);
+                    } else if (v instanceof java.util.Collection) {
+                        java.util.Collection<?> col =
+                                (java.util.Collection<?>) v;
+                        sb.append("List[").append(col.size())
+                                .append(']');
+                        for (Object e : col) {
+                            if (e != null) {
+                                sb.append(probeObjFields(e, 0));
+                                break;
+                            }
+                        }
+                    } else {
+                        sb.append(probeObjFields(v, depth - 1));
+                    }
+                } catch (Throwable ignored) {}
+                if (n >= 14 || sb.length() > 900) break;
+            }
+            if (n >= 14 || sb.length() > 900) break;
+        }
+        sb.append('}');
+        return sb.toString();
+    }
+
+    private static String probeComponents(View itemView) {
+        StringBuilder sb = new StringBuilder();
+        java.util.ArrayDeque<View> stack =
+                new java.util.ArrayDeque<View>();
+        stack.push(itemView);
+        int budget = 200, litho = 0;
+        while (!stack.isEmpty() && budget-- > 0 && litho < 4) {
+            View v = stack.pop();
+            if ("com.facebook.litho.LithoView".equals(
+                    v.getClass().getName())) {
+                litho++;
+                for (String fn : new String[]{"A02", "A00", "A01"}) {
+                    try {
+                        java.lang.reflect.Field f =
+                                v.getClass().getField(fn);
+                        Object o = f.get(v);
+                        if (o == null) continue;
+                        if (sb.length() > 0) sb.append(" | ");
+                        sb.append(fn).append('=')
+                                .append(probeObjFields(o,
+                                        "A02".equals(fn) ? 2 : 1));
+                    } catch (Throwable ignored) {}
+                    if (sb.length() > 1400) break;
+                }
+                if (sb.length() > 1400) break;
+            }
+            if (v instanceof ViewGroup) {
+                ViewGroup g = (ViewGroup) v;
+                for (int i = g.getChildCount() - 1; i >= 0; i--)
+                    stack.push(g.getChildAt(i));
+            }
+        }
+        if (litho == 0) sb.append("noLitho row=")
+                .append(itemView.getClass().getName());
+        return sb.toString();
+    }
+
+    private static void feedProbe(Object adapter, View itemView,
+            int position) {
+        if (!PROBE_MODE) return;
+        try {
+            String[] surf = probeSurface(itemView);
+            String surface = surf[0];
+            int binds = probeCounter(feedProbeBindsBySurface,
+                    surface).incrementAndGet();
+            feedProbeBinds.incrementAndGet();
+            String label = feedRowLabel(itemView);
+            // Adapter inventory once per class: list fields
+            // (feed_items candidates) with size + elem class.
+            String adapterName = adapter.getClass().getName();
+            if (feedProbeAdaptersSeen.size() < 24
+                    && feedProbeAdaptersSeen.add(
+                            adapterName + "@" + surface)) {
+                StringBuilder inv = new StringBuilder();
+                for (Class<?> c = adapter.getClass(); c != null
+                        && !c.getName().startsWith("java.");
+                        c = c.getSuperclass()) {
+                    for (java.lang.reflect.Field f
+                            : c.getDeclaredFields()) {
+                        if (java.lang.reflect.Modifier.isStatic(
+                                f.getModifiers())) continue;
+                        String fn = f.getName().toLowerCase();
+                        boolean listLike = java.util.Collection.class
+                                .isAssignableFrom(f.getType());
+                        if (!listLike && !fn.contains("ad")
+                                && !fn.contains("feed")
+                                && !fn.contains("inject")
+                                && !fn.contains("sponsor")) continue;
+                        try {
+                            f.setAccessible(true);
+                            Object v = f.get(adapter);
+                            if (inv.length() > 0) inv.append(' ');
+                            inv.append(f.getName()).append(':')
+                                    .append(f.getType()
+                                            .getSimpleName());
+                            if (v instanceof java.util.Collection) {
+                                java.util.Collection<?> col =
+                                        (java.util.Collection<?>) v;
+                                inv.append('[').append(col.size())
+                                        .append(']');
+                                for (Object o : col) {
+                                    if (o != null) {
+                                        inv.append(probeObjFields(
+                                                o, 1));
+                                        break;
+                                    }
+                                }
+                            } else {
+                                inv.append(v == null ? "=null"
+                                        : "=" + v.getClass()
+                                                .getName());
+                            }
+                        } catch (Throwable ignored) {}
+                        if (inv.length() > 600) break;
+                    }
+                    if (inv.length() > 600) break;
+                }
+                diag("adblock feed-probe ver=1.7fix45 surface="
+                        + surface + " adapter=" + adapterName
+                        + " rv=" + surf[1] + " rvId=" + surf[2]
+                        + " act=" + surf[3]
+                        + " fields=[" + inv + "]");
+            }
+            if (label == null && binds > 300) return;
+            Object item = null;
+            try {
+                java.lang.reflect.Method gi = adapter.getClass()
+                        .getMethod("getItem", int.class);
+                item = gi.invoke(adapter,
+                        Integer.valueOf(position));
+            } catch (Throwable ignored) {}
+            int kind = item == null ? 0 : adElementKind(item, 0);
+            String set = kind != 0 ? adFieldsSetOf(item) : "";
+            // Item fields with ad/feed/inject/sponsor names,
+            // plus nested object proof one level down.
+            StringBuilder named = new StringBuilder();
+            if (item != null) {
+                for (Class<?> c = item.getClass(); c != null
+                        && !c.getName().startsWith("java.");
+                        c = c.getSuperclass()) {
+                    for (java.lang.reflect.Field f
+                            : c.getDeclaredFields()) {
+                        if (java.lang.reflect.Modifier.isStatic(
+                                f.getModifiers())) continue;
+                        String fn = f.getName().toLowerCase();
+                        if (!fn.contains("ad") && !fn.contains("feed")
+                                && !fn.contains("inject")
+                                && !fn.contains("sponsor")
+                                && !fn.contains("media")
+                                && !fn.contains("item")) continue;
+                        try {
+                            f.setAccessible(true);
+                            Object v = f.get(item);
+                            if (named.length() > 0) named.append(' ');
+                            named.append(f.getName()).append(':')
+                                    .append(f.getType()
+                                            .getSimpleName());
+                            if (v == null) {
+                                named.append("=null");
+                            } else if (v instanceof Boolean
+                                    || v instanceof Number
+                                    || v instanceof String) {
+                                named.append('=').append(v);
+                            } else {
+                                named.append('=').append(
+                                        v.getClass().getName());
+                                int nk = adElementKind(v, 0);
+                                if (nk != 0)
+                                    named.append("/kind").append(nk)
+                                            .append('[')
+                                            .append(adFieldsSetOf(v))
+                                            .append(']');
+                            }
+                        } catch (Throwable ignored) {}
+                        if (named.length() > 600) break;
+                    }
+                    if (named.length() > 600) break;
+                }
+            }
+            // 1.7fix38 split caps + dedup. Labeled rows
+            // (sponsored ground truth) always log up to
+            // 200/surface; unlabeled rows are a 20/surface
+            // comparison sample. Comp computed before the
+            // slot is reserved so duplicates waste nothing.
+            boolean labeled = label != null || kind != 0;
+            if (!labeled && probeCounter(
+                    feedProbeUnlabeledBySurface, surface)
+                    .get() >= 20) return;
+            String comp = probeComponents(itemView);
+            String sig = surface + "|" + label + "|"
+                    + itemView.getHeight() + "|" + kind + "|"
+                    + comp.hashCode();
+            synchronized (feedProbeSeen) {
+                if (feedProbeSeen.size() > 2000)
+                    feedProbeSeen.clear();
+                if (!feedProbeSeen.add(sig)) return;
+            }
+            java.util.concurrent.atomic.AtomicInteger loggedC =
+                    probeCounter(labeled
+                            ? feedProbeLabeledBySurface
+                            : feedProbeUnlabeledBySurface, surface);
+            int cap = labeled ? 200 : 20;
+            if (loggedC.incrementAndGet() > cap) return;
+            feedProbeLogged.incrementAndGet();
+            (labeled ? feedProbeLabeledLogged
+                    : feedProbeUnlabeledLogged).incrementAndGet();
+            diag("adblock feed-probe ver=1.7fix45 surface="
+                    + surface + " rv=" + surf[1]
+                    + " rvId=" + surf[2] + " act=" + surf[3]
+                    + " pos="
+                    + position + " label=" + label
+                    + " item=" + (item == null ? "null"
+                            : item.getClass().getName())
+                    + " kind=" + kind + " fields=[" + set
+                    + "] named=[" + named + "] binds=" + binds
+                    + " h=" + itemView.getHeight()
+                    + " comp=[" + comp + "]");
+        } catch (Throwable t) {
+            if (!feedProbeErrorLogged) {
+                feedProbeErrorLogged = true;
+                diag("adblock feed-probe error ver=1.7fix45: " + t);
+            }
+        }
+    }
+
+    // 1.7fix38 sweep-driven probe over visible RV children;
+    // adapter via getAdapter(), pos via childAdapterPos.
+    private static volatile long sweepProbeLastMs;
+    private static void sweepFeedProbe(ViewGroup rv) {
+        if (!PROBE_MODE) return;
+        try {
+            // 1.7fix38 perf: probe label-scans every row;
+            // 1s cadence is enough for diag, sweep cadence
+            // was stealing main-thread time (Zen: still
+            // not smooth). Blocking path unaffected.
+            long nowP = android.os.SystemClock.uptimeMillis();
+            if (nowP - sweepProbeLastMs < 1000) return;
+            sweepProbeLastMs = nowP;
+            probeHeartbeat();
+            Object adapter = null;
+            for (Class<?> c = rv.getClass(); c != null; c = c.getSuperclass()) {
+                try {
+                    Method m = c.getDeclaredMethod("getAdapter");
+                    m.setAccessible(true);
+                    adapter = m.invoke(rv);
+                    break;
+                } catch (NoSuchMethodException e) { }
+            }
+            if (adapter == null) return;
+            for (int i = 0; i < rv.getChildCount(); i++) {
+                View child = rv.getChildAt(i);
+                if (child == null) continue;
+                probeSweepRows.incrementAndGet();
+                feedProbe(adapter, child, childAdapterPos(rv, child));
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    // 1.7fix38 LITHO key grouping (data-layer breakthrough).
+    // fix33 diag proof: ad unit rows share one media id in
+    // ComponentTree.A0G keys -- header
+    // LITHO_MEDIA_HEADER/4058976011100950307/... and CTA
+    // LITHO_AD_CTA/4058976011100950307/SLIDING..., media
+    // LITHO_CAROUSEL_CONTENT/<same id>/..., footer
+    // LITHO_COALESCED_FOOTER/<same id>... Normal sampled
+    // rows carry LITHO_MEDIA_HEADER / LITHO_MEDIA_CONTENT /
+    // LITHO_FULL_HEIGHT_SINGLE_MEDIA / LITHO_GAP_HEADER /
+    // LITHO_COALESCED_FOOTER with their own ids and never a
+    // LITHO_AD_* key. Gate: an id is proven ad ONLY by a
+    // LITHO_AD_* row; then every row with that id collapses
+    // (header/media/actions/caption/CTA). No LITHO_AD_*
+    // proof -> id never collapses here. Safe mode otherwise
+    // unchanged (label rows still collapse alone, tall rows
+    // never collapse by label, tail/orphan off).
+    private static final java.util.Set<String> provenAdMediaIds =
+            java.util.Collections.synchronizedSet(
+                    new java.util.LinkedHashSet<String>());
+    // Rows collapsed by key grouping: row -> proven id.
+    // On recycle the row's current keys no longer contain
+    // that id -> restore (bind hook never fires for feed
+    // rows, sweep is the discriminating event).
+    private static final java.util.WeakHashMap<View, String>
+            keyCollapsedRows =
+            new java.util.WeakHashMap<View, String>();
+    private static final java.util.concurrent.atomic.AtomicInteger
+            keyCollapsedTotal =
+            new java.util.concurrent.atomic.AtomicInteger();
+    // 1.7fix45: when alpha prehide was applied, for
+    // heldMs evidence distinguishing module alpha delay
+    // from network image delay (393K/s: image late with
+    // no alpha-restore record = network, not module).
+    private static final java.util.WeakHashMap<View, Long>
+            alphaZeroSince =
+            new java.util.WeakHashMap<View, Long>();
+    private static final java.util.concurrent.atomic.AtomicInteger
+            alphaRestoreTotal =
+            new java.util.concurrent.atomic.AtomicInteger();
+    private static final java.util.concurrent.atomic.AtomicInteger
+            keyRestoredTotal =
+            new java.util.concurrent.atomic.AtomicInteger();
+    private static volatile java.lang.reflect.Field[] lithoViewFields;
+    private static final java.util.concurrent.ConcurrentHashMap<Class<?>, Object>
+            lithoKeyFields =
+            new java.util.concurrent.ConcurrentHashMap<Class<?>, Object>();
+
+    // 1.7fix45 perf: same key strings re-parsed every
+    // pre-draw/sweep pass; cache parse by string (bounded).
+    private static final java.util.concurrent.ConcurrentHashMap<String, String[]>
+            lithoKeyParseCache =
+            new java.util.concurrent.ConcurrentHashMap<String, String[]>();
+    private static final String[] LITHO_KEY_NONE = new String[0];
+
+    // Parse "LITHO_<TYPE>/<digits>..." -> {type, id} or null.
+    private static String[] parseLithoKey(Object v) {
+        if (!(v instanceof String)) return null;
+        String s = (String) v;
+        String[] cached = lithoKeyParseCache.get(s);
+        if (cached != null)
+            return cached.length == 0 ? null : cached;
+        String[] parsed = parseLithoKeyInner(s);
+        if (lithoKeyParseCache.size() > 512)
+            lithoKeyParseCache.clear();
+        lithoKeyParseCache.put(s,
+                parsed == null ? LITHO_KEY_NONE : parsed);
+        return parsed;
+    }
+
+    private static String[] parseLithoKeyInner(String s) {
+        if (!s.startsWith("LITHO_")) return null;
+        int slash = s.indexOf('/');
+        if (slash <= 6) return null;
+        int i = slash + 1;
+        while (i < s.length() && Character.isDigit(s.charAt(i))) i++;
+        // 1.7fix38: FULL_HEIGHT_SINGLE_MEDIA keys carry a
+        // 9-digit id (fix37 diag: .../377541665 ad row,
+        // .../404999140 normal rows) -- the >=10 gate
+        // rejected every full-height unit, ad leaked
+        // whole. Relax to >=6; proof gate unchanged
+        // (LITHO_AD_* or exact sponsored label only), so
+        // normal 9-digit rows never collapse unproven.
+        if (i - slash - 1 < 6) return null;
+        return new String[]{s.substring(0, slash),
+                s.substring(slash + 1, i)};
+    }
+
+    // All LITHO keys in a row's LithoView ComponentTrees.
+    private static java.util.List<String[]> rowLithoKeys(View row) {
+        java.util.List<String[]> out = new ArrayList<String[]>();
+        try {
+            java.lang.reflect.Field[] lvf = lithoViewFields;
+            if (lvf == null) {
+                Class<?> lc = Class.forName(
+                        "com.facebook.litho.LithoView", false, loader);
+                java.util.List<java.lang.reflect.Field> tmp =
+                        new ArrayList<java.lang.reflect.Field>();
+                for (String fn : new String[]{"A00", "A01", "A02"}) {
+                    try { tmp.add(lc.getField(fn)); }
+                    catch (Throwable ignored) {}
+                }
+                lvf = tmp.toArray(new java.lang.reflect.Field[0]);
+                lithoViewFields = lvf;
+            }
+            // 1.7fix38 perf: feed rows are LithoViews;
+            // direct field read, no stack allocation.
+            if ("com.facebook.litho.LithoView".equals(
+                    row.getClass().getName())) {
+                for (java.lang.reflect.Field f : lvf) {
+                    try {
+                        Object tree = f.get(row);
+                        if (tree == null) continue;
+                        Object kf = lithoKeyFields.get(
+                                tree.getClass());
+                        if (kf == null) {
+                            kf = Boolean.FALSE;
+                            for (Class<?> c = tree.getClass();
+                                    c != null; c = c.getSuperclass()) {
+                                try {
+                                    java.lang.reflect.Field g =
+                                            c.getDeclaredField("A0G");
+                                    g.setAccessible(true);
+                                    kf = g;
+                                    break;
+                                } catch (NoSuchFieldException e) {}
+                            }
+                            lithoKeyFields.put(tree.getClass(), kf);
+                        }
+                        if (kf instanceof java.lang.reflect.Field) {
+                            String[] key = parseLithoKey(
+                                    ((java.lang.reflect.Field) kf)
+                                            .get(tree));
+                            if (key != null) out.add(key);
+                        }
+                    } catch (Throwable ignored) {}
+                }
+                return out;
+            }
+            java.util.ArrayDeque<View> stack =
+                    new java.util.ArrayDeque<View>();
+            stack.push(row);
+            int budget = 160, litho = 0;
+            while (!stack.isEmpty() && budget-- > 0 && litho < 4) {
+                View v = stack.pop();
+                if ("com.facebook.litho.LithoView".equals(
+                        v.getClass().getName())) {
+                    litho++;
+                    for (java.lang.reflect.Field f : lvf) {
+                        try {
+                            Object tree = f.get(v);
+                            if (tree == null) continue;
+                            Object kf = lithoKeyFields.get(
+                                    tree.getClass());
+                            if (kf == null) {
+                                kf = Boolean.FALSE;
+                                for (Class<?> c = tree.getClass();
+                                        c != null; c = c.getSuperclass()) {
+                                    try {
+                                        java.lang.reflect.Field g =
+                                                c.getDeclaredField("A0G");
+                                        g.setAccessible(true);
+                                        kf = g;
+                                        break;
+                                    } catch (NoSuchFieldException e) {}
+                                }
+                                lithoKeyFields.put(tree.getClass(), kf);
+                            }
+                            if (kf instanceof java.lang.reflect.Field) {
+                                String[] key = parseLithoKey(
+                                        ((java.lang.reflect.Field) kf)
+                                                .get(tree));
+                                if (key != null) out.add(key);
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                }
+                // 1.7fix38 anti-flash: pre-draw runs this per
+                // frame; a LithoView's key is on itself, its
+                // internal subtree carries no row keys. Prune
+                // descent so a LithoView row costs one pop.
+                if (v instanceof ViewGroup
+                        && !"com.facebook.litho.LithoView".equals(
+                                v.getClass().getName())) {
+                    ViewGroup g = (ViewGroup) v;
+                    for (int i = g.getChildCount() - 1; i >= 0; i--)
+                        stack.push(g.getChildAt(i));
+                }
+            }
+        } catch (Throwable ignored) {}
+        return out;
+    }
+
+    // 1.7fix38 header proof: CTA proof arrives late (diag
+    // 21:26:04 header/media visible, hide 21:26:05 only
+    // when LITHO_AD_CTA row attached) -- that gap is the
+    // flash Zen sees. A MEDIA_HEADER row carrying an exact
+    // kind-1 sponsored label proves its own id at header
+    // bind time. Normal headers never carry that label.
+    // Checked row+id cached; label binds with the header
+    // component, CTA proof remains the fallback.
+    private static final java.util.WeakHashMap<View, String>
+            headerProofChecked =
+            new java.util.WeakHashMap<View, String>();
+
+    private static boolean rowHasSponsoredLabel(View row) {
+        try {
+            java.util.ArrayDeque<View> stack =
+                    new java.util.ArrayDeque<View>();
+            stack.push(row);
+            int budget = 320;
+            while (!stack.isEmpty() && budget-- > 0) {
+                View v = stack.pop();
+                String l = anyViewLabel(v);
+                if (l != null && adLabelKind(l) == 1)
+                    return true;
+                if (v instanceof ViewGroup) {
+                    ViewGroup g = (ViewGroup) v;
+                    for (int i = g.getChildCount() - 1; i >= 0; i--)
+                        stack.push(g.getChildAt(i));
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private static boolean rowHasFeedbackOrStrongCta(View row) {
+        try {
+            java.util.ArrayDeque<View> stack =
+                    new java.util.ArrayDeque<View>();
+            stack.push(row);
+            int budget = 320;
+            while (!stack.isEmpty() && budget-- > 0) {
+                View v = stack.pop();
+                String l = anyViewLabel(v);
+                if (l != null && (isAdFeedbackLabel(l)
+                        || isStrongAdLabel(l)))
+                    return true;
+                if (v instanceof ViewGroup) {
+                    ViewGroup g = (ViewGroup) v;
+                    for (int i = g.getChildCount() - 1; i >= 0; i--)
+                        stack.push(g.getChildAt(i));
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private static void proveAdMediaId(String id) {
+        synchronized (provenAdMediaIds) {
+            if (provenAdMediaIds.add(id)
+                    && provenAdMediaIds.size() > 300) {
+                java.util.Iterator<String> it =
+                        provenAdMediaIds.iterator();
+                it.next(); it.remove();
+            }
+        }
+    }
+
+    // 1.7fix38 anti-flash: the 300ms sweep cadence left a
+    // proven ad row visible up to 300ms (Zen: still a bit,
+    // a bit of flicker). A pre-draw listener collapses
+    // proven-id rows before their first drawn frame.
+    // Key scan is pruned (LithoView row = one pop), normal
+    // rows are never prehidden or collapsed here.
+    private static final java.util.WeakHashMap<ViewGroup, Boolean>
+            lithoPreDrawInstalled =
+            new java.util.WeakHashMap<ViewGroup, Boolean>();
+    private static volatile boolean lithoPreDrawBusy;
+    // 1.7fix38 perf: fix36 pre-draw scanned every frame
+    // (reflection + list/set allocation per row at 60fps)
+    // -- Zen: slight lag, white areas. Throttle to 50ms
+    // and skip when the child signature (identities +
+    // tops) is unchanged; a proven ad row is still caught
+    // within one throttle window, no 300ms flash return.
+    private static volatile long lithoPreDrawLastMs;
+    private static volatile int lithoPreDrawLastSig;
+
+    private static void installLithoPreDraw(final ViewGroup rv) {
+        try {
+            if (!rv.getClass().getName().contains("MainFeed"))
+                return;
+            synchronized (lithoPreDrawInstalled) {
+                if (lithoPreDrawInstalled.containsKey(rv))
+                    return;
+                lithoPreDrawInstalled.put(rv, Boolean.TRUE);
+            }
+            rv.getViewTreeObserver().addOnPreDrawListener(
+                    new android.view.ViewTreeObserver
+                            .OnPreDrawListener() {
+                @Override public boolean onPreDraw() {
+                    if (lithoPreDrawBusy) return true;
+                    long now = android.os.SystemClock.uptimeMillis();
+                    if (now - lithoPreDrawLastMs < 40) return true; // 1.7fix45: rollback to fix45 40ms (fix46 every-frame lagged)
+                    // 1.7fix45: NO signature gate. Litho
+                    // text/keys bind late into a row with
+                    // unchanged identity/height/visibility;
+                    // the sig gate skipped every later
+                    // pre-draw, so the suggested-users card
+                    // (diag source=sweep h=949) and ads
+                    // flashed until the 300ms sweep. The
+                    // 40ms throttle + per-row caches bound
+                    // cost; always scan when shown.
+                    lithoPreDrawLastMs = now;
+                    lithoPreDrawBusy = true;
+                    try {
+                        if (rv.isShown()) {
+                            sweepLithoAdGroups(rv);
+                            // 1.7fix45: suggested-users card
+                            // only collapsed in the 300ms
+                            // sweep (diag 22:03:33 source=
+                            // sweep) -- visible flash first.
+                            // Exact-evidence check here, in
+                            // pre-draw, same proof as sweep.
+                            predrawSuggestedUsers(rv);
+                        }
+                    } catch (Throwable ignored) {}
+                    lithoPreDrawBusy = false;
+                    return true;
+                }
+            });
+            diag("adblock litho predraw installed"
+                    + " ver=1.7fix45 rv="
+                    + rv.getClass().getName());
+        } catch (Throwable ignored) {}
+    }
+
+    private static volatile long lastLithoSweepMs;
+    private static int reCollapseLogCount;
+
+    private static void sweepLithoAdGroups(ViewGroup rv) {
+        // 1.7fix45: pre-draw (80ms) and the 300ms sweep both
+        // call this; dedupe passes closer than 100ms.
+        long nowLitho = android.os.SystemClock.uptimeMillis();
+        if (nowLitho - lastLithoSweepMs < 40) return; // 1.7fix45 align predraw
+        lastLithoSweepMs = nowLitho;
+        try {
+            // Feed only: Reels full-screen ad pages keep the
+            // existing skip path, never row-collapse here.
+            if (!rv.getClass().getName().contains("MainFeed"))
+                return;
+            int n = rv.getChildCount();
+            java.util.List<View> rows = new ArrayList<View>();
+            java.util.List<java.util.List<String[]>> keysList =
+                    new ArrayList<java.util.List<String[]>>();
+            // Pass 1: collect keys, register LITHO_AD_* proof.
+            for (int i = 0; i < n; i++) {
+                View child = rv.getChildAt(i);
+                if (child == null) continue;
+                java.util.List<String[]> keys = rowLithoKeys(child);
+                rows.add(child);
+                keysList.add(keys);
+                for (String[] k : keys) {
+                    if (k[0].startsWith("LITHO_AD_")) {
+                        proveAdMediaId(k[1]);
+                    } else if ((k[0].equals("LITHO_MEDIA_HEADER")
+                            // 1.7fix38: full-height single-media
+                            // unit has header overlaid on the
+                            // media row itself; exact sponsored
+                            // label on that row proves its id.
+                            || k[0].equals(
+                                    "LITHO_FULL_HEIGHT_SINGLE_MEDIA"))
+                            && !provenAdMediaIds.contains(k[1])) {
+                        // 1.7fix45: sponsored label binds
+                        // late on full-height rows (diag
+                        // tall-row skip x2, Binance); expire
+                        // negative check every 100ms (fix45: prove earlier, Zen: ads caught a bit late).
+                        String ck = k[1] + "@"
+                                + (nowLitho / 100);
+                        String checked;
+                        synchronized (headerProofChecked) {
+                            checked = headerProofChecked.get(child);
+                        }
+                        if (!ck.equals(checked)) {
+                            synchronized (headerProofChecked) {
+                                headerProofChecked.put(child, ck);
+                            }
+                            if (rowHasSponsoredLabel(child))
+                                proveAdMediaId(k[1]);
+                        }
+                    } else if (!provenAdMediaIds
+                            .contains(k[1])) {
+                        // 1.7fix45 Binance: CTA burned into
+                        // creative, no LITHO_AD_* row; the
+                        // feedback card / strong CTA exact
+                        // text on a keyed row proves its id.
+                        String ck = k[1] + "@"
+                                + (nowLitho / 100);
+                        String checked;
+                        synchronized (headerProofChecked) {
+                            checked = headerProofChecked
+                                    .get(child);
+                        }
+                        if (!ck.equals(checked)) {
+                            synchronized (headerProofChecked) {
+                                headerProofChecked.put(
+                                        child, ck);
+                            }
+                            if (rowHasFeedbackOrStrongCta(
+                                    child)) {
+                                proveAdMediaId(k[1]);
+                                diag("adblock litho-ad prove"
+                                        + " ver=1.7fix45 id="
+                                        + k[1] + " key=" + k[0]
+                                        + " via=feedback-cta");
+                            }
+                        }
+                    }
+                }
+            }
+            // Pass 2: restore recycled key rows, collapse
+            // every row of a proven id.
+            for (int i = 0; i < rows.size(); i++) {
+                View child = rows.get(i);
+                java.util.List<String[]> keys = keysList.get(i);
+                java.util.Set<String> ids =
+                        new java.util.HashSet<String>();
+                for (String[] k : keys) ids.add(k[1]);
+                String tracked;
+                synchronized (keyCollapsedRows) {
+                    tracked = keyCollapsedRows.get(child);
+                }
+                // 1.7fix38: restore ONLY when current keys
+                // explicitly name a different id (true recycle
+                // into another post). Empty keys = A0G cleared
+                // transiently (Litho unbinds a collapsed row,
+                // rebind in flight) -- fix34 restored on empty
+                // and the ad came back (keyCollapsed=3
+                // keyRestored=3, same id). Same id or empty
+                // keeps the row collapsed.
+                if (tracked != null && !ids.isEmpty()
+                        && !ids.contains(tracked)) {
+                    synchronized (keyCollapsedRows) {
+                        keyCollapsedRows.remove(child);
+                    }
+                    boolean collapsed;
+                    synchronized (collapsedContainers) {
+                        collapsed = collapsedContainers
+                                .containsKey(child);
+                    }
+                    if (collapsed) {
+                        restoreGroup(child);
+                        synchronized (collapsedContainers) {
+                            if (collapsedContainers
+                                    .containsKey(child)) {
+                                java.util.List<View> self =
+                                        new ArrayList<View>();
+                                self.add(child);
+                                synchronized (collapsedGroups) {
+                                    collapsedGroups.put(child, self);
+                                }
+                                restoreGroup(child);
+                            }
+                        }
+                        int kr = keyRestoredTotal
+                                .incrementAndGet();
+                        if (kr <= 5 || kr % 50 == 0)
+                            diag("adblock litho-ad recycle-restore"
+                                    + " ver=1.7fix45 id=" + tracked
+                                    + " cur=" + ids
+                                    + " total=" + kr);
+                    }
+                }
+                // 1.7fix38 alpha fallback: a visible row at
+                // alpha 0 that is neither collapsed nor a
+                // proven ad id is residual prehide on a
+                // recycled normal row (white area, image
+                // never shows) -- restore alpha. Network
+                // placeholder rows keep alpha 1 and show
+                // IG's own retry text, untouched here.
+                boolean anyProven = false;
+                for (String[] k : keys)
+                    if (provenAdMediaIds.contains(k[1]))
+                        anyProven = true;
+                if (!anyProven && child.getAlpha() < 0.05f
+                        && child.getVisibility() == View.VISIBLE
+                        && child.getHeight() > 0) {
+                    boolean coll;
+                    synchronized (collapsedContainers) {
+                        coll = collapsedContainers
+                                .containsKey(child);
+                    }
+                    // 1.7fix45: stale collapsed state must
+                    // not block alpha restore on a row that
+                    // is visibly laid out (height>0) with
+                    // explicit non-proven keys -- that was
+                    // the residual white area (fix38 diag
+                    // alpha-restore=0). Collapsed ad rows
+                    // sit at height 0, untouched here.
+                    // 1.7fix45: Zen clarified images appear
+                    // late (not flicker). A laid-out visible
+                    // row whose keys are still empty (Litho
+                    // rebind in flight) waited for keys
+                    // before alpha restore -- image delayed.
+                    // Restore when not collapsed, or keys
+                    // explicitly non-proven; tracked key-
+                    // collapsed ad rows stay hidden.
+                    if (!coll || !ids.isEmpty()
+                            || tracked == null) {
+                        synchronized (adPageHiddenAlpha) {
+                            adPageHiddenAlpha.remove(child);
+                        }
+                        try { child.setAlpha(1f); }
+                        catch (Throwable ignored) {}
+                        long heldMs = -1;
+                        synchronized (alphaZeroSince) {
+                            Long since = alphaZeroSince
+                                    .remove(child);
+                            if (since != null) heldMs =
+                                android.os.SystemClock
+                                    .uptimeMillis() - since;
+                        }
+                        int ar = alphaRestoreTotal
+                                .incrementAndGet();
+                        if (ar <= 10 || ar % 20 == 0)
+                            diag("adblock alpha-restore"
+                                    + " ver=1.7fix45 h="
+                                    + child.getHeight()
+                                    + " heldMs=" + heldMs
+                                    + " total=" + ar);
+                    }
+                }
+                for (String[] k : keys) {
+                    if (!provenAdMediaIds.contains(k[1])) continue;
+                    boolean wasCollapsed;
+                    synchronized (collapsedContainers) {
+                        wasCollapsed = collapsedContainers
+                                .containsKey(child);
+                    }
+                    int h = child.getHeight();
+                    // 1.7fix38 alpha prehide, proven-id rows
+                    // only: register original alpha first so
+                    // collapseRow captures it (1.6bug31) and a
+                    // recycled normal row restores visible.
+                    if (!wasCollapsed) {
+                        synchronized (adPageHiddenAlpha) {
+                            if (!adPageHiddenAlpha
+                                    .containsKey(child))
+                                adPageHiddenAlpha.put(child,
+                                        child.getAlpha());
+                        }
+                        if (child.getAlpha() > 0f) {
+                            try { child.setAlpha(0f); }
+                            catch (Throwable ignored) {}
+                            synchronized (alphaZeroSince) {
+                                alphaZeroSince.put(child,
+                                    android.os.SystemClock
+                                        .uptimeMillis());
+                            }
+                        }
+                    }
+                    // 1.7fix45: already collapsed at 0/GONE:
+                    // re-applying layout params + alpha every
+                    // pass is layout churn (image flicker).
+                    if (!(wasCollapsed && h == 0
+                            && child.getVisibility()
+                                    != View.VISIBLE))
+                        collapseRow(child);
+                    synchronized (keyCollapsedRows) {
+                        keyCollapsedRows.put(child, k[1]);
+                    }
+                    if (!wasCollapsed) {
+                        int total = keyCollapsedTotal
+                                .incrementAndGet();
+                        if (total <= 10 || total % 50 == 0)
+                            diag("adblock litho-ad hide"
+                                    + " ver=1.7fix45 id=" + k[1]
+                                    + " key=" + k[0] + " h=" + h
+                                    + " total=" + total);
+                    }
+                    break;
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    // 1.7fix45: pre-draw suggested-users card check.
+    // Same exact proof as the sweep path (title 为你推荐/
+    // Suggested for you + 查看全部/See all + follow-card
+    // evidence in-row or next row); title alone never
+    // collapses, suggested POSTS untouched. Per-row
+    // cache (height+childCount+litho keys) so unchanged
+    // rows are not rescanned every pre-draw window; the
+    // 300ms sweep remains the fallback.
+    private static final java.util.WeakHashMap<View, String>
+            sugUsersChecked =
+            new java.util.WeakHashMap<View, String>();
+
+    private static void predrawSuggestedUsers(ViewGroup rv) {
+        try {
+            for (int i = 0; i < rv.getChildCount(); i++) {
+                View child = rv.getChildAt(i);
+                if (child == null
+                        || child.getVisibility() != View.VISIBLE
+                        || child.getHeight() <= 200) continue;
+                synchronized (collapsedContainers) {
+                    if (collapsedContainers.containsKey(child))
+                        continue;
+                }
+                StringBuilder sb = new StringBuilder();
+                sb.append(child.getHeight()).append(':')
+                  .append(child instanceof ViewGroup
+                          ? ((ViewGroup) child).getChildCount()
+                          : 0);
+                for (String[] k : rowLithoKeys(child))
+                    sb.append(':').append(k[0])
+                      .append('/').append(k[1]);
+                String sig = sb.toString();
+                // 1.7fix45: Litho text binds late without
+                // height/key change; a cached negative hid
+                // the card until sweep (flash). Expire the
+                // cache after 250ms so late-bound title/
+                // see-all/follow text is rescanned.
+                long nowSug = android.os.SystemClock
+                        .uptimeMillis();
+                synchronized (sugUsersChecked) {
+                    String prev = sugUsersChecked.get(child);
+                    if (prev != null
+                            && prev.startsWith(sig + "@")) {
+                        long at = 0;
+                        try {
+                            at = Long.parseLong(prev
+                                    .substring(sig.length() + 1));
+                        } catch (Throwable ignored) {}
+                        if (nowSug - at < 50) continue;
+                    }
+                    sugUsersChecked.put(child,
+                            sig + "@" + nowSug);
+                }
+                boolean title = false, seeAll = false,
+                        follow = false;
+                java.util.ArrayDeque<View> stack =
+                        new java.util.ArrayDeque<View>();
+                stack.push(child);
+                int budget = 320;
+                while (!stack.isEmpty() && budget-- > 0) {
+                    View v = stack.pop();
+                    try {
+                        java.util.HashSet<String> exact =
+                                new java.util.HashSet<String>();
+                        if (v instanceof TextView) {
+                            CharSequence t =
+                                    ((TextView) v).getText();
+                            if (t != null)
+                                exact.add(t.toString().trim());
+                        }
+                        CharSequence cd =
+                                v.getContentDescription();
+                        if (cd != null)
+                            exact.add(cd.toString().trim());
+                        String rt = reflectedText(v);
+                        if (rt != null) exact.add(rt);
+                        if (exact.contains("为你推荐")
+                                || exact.contains(
+                                        "Suggested for you"))
+                            title = true;
+                        else if (exact.contains("查看全部")
+                                || exact.contains("See all"))
+                            seeAll = true;
+                        else if (exact.contains("关注")
+                                || exact.contains("Follow"))
+                            follow = true;
+                    } catch (Throwable ignored) {}
+                    if (title && seeAll) break; // tall-row evidence below
+                    if (v instanceof ViewGroup) {
+                        ViewGroup g = (ViewGroup) v;
+                        for (int j = g.getChildCount() - 1;
+                                j >= 0; j--)
+                            stack.push(g.getChildAt(j));
+                    }
+                }
+                if (!title || !seeAll) {
+                    // 1.7fix45: partial evidence = text
+                    // still binding; drop negative cache
+                    // so next pre-draw window rescans.
+                    if (title || seeAll) {
+                        synchronized (sugUsersChecked) {
+                            sugUsersChecked.remove(child);
+                        }
+                    }
+                    continue;
+                }
+                java.util.List<View> rows =
+                        new ArrayList<View>();
+                rows.add(child);
+                // 1.7fix45: title+see-all inside one tall
+                // row (>400; card ~949) is card-specific;
+                // suggested-post headers are short and
+                // carry no 查看全部. Follow text binds
+                // last, waiting for it caused the flash.
+                boolean cardEvidence = follow
+                        || child.getHeight() > 400;
+                if (!cardEvidence
+                        && i + 1 < rv.getChildCount()) {
+                    View sib = rv.getChildAt(i + 1);
+                    if (sib != null && !isStoryRow(sib)
+                            && !isNextPostHeader(sib)
+                            && (subtreeHasExactText(sib, "关注")
+                                || subtreeHasExactText(
+                                        sib, "Follow"))
+                            && (subtreeHasExactText(
+                                        sib, "为你推荐")
+                                || subtreeHasExactText(sib,
+                                        "Suggested for you"))) {
+                        rows.add(sib);
+                        cardEvidence = true;
+                    }
+                }
+                if (!cardEvidence) continue;
+                StringBuilder heights = new StringBuilder();
+                boolean anyNew = false;
+                for (View row : rows) {
+                    if (heights.length() > 0)
+                        heights.append(',');
+                    heights.append(row.getHeight());
+                    if (collapseRow(row)) anyNew = true;
+                }
+                synchronized (collapsedGroups) {
+                    collapsedGroups.put(child, rows);
+                }
+                if (anyNew) {
+                    rv.requestLayout();
+                    adViewHidden++;
+                    diag("adblock view-label hide #"
+                            + adViewHidden
+                            + " label=为你推荐用户卡"
+                            + " source=predraw ver=1.7fix45"
+                            + " rows=" + rows.size()
+                            + " heights=[" + heights + "]");
+                }
+            }
+        } catch (Throwable ignored) {}
     }
 
     private static void onBindItemView(final Object adapter,
@@ -2260,6 +3981,20 @@ public class InstagramHook {
 
     private static void onBindItemViewInner(final Object adapter,
             final View itemView, final int position) {
+        // 1.7fix25 SAFE MODE restore-only: bind is the
+        // discriminating recycle event. Only rows carrying
+        // stale collapse state are scanned; all other binds
+        // return immediately (no lag, no prehide collapse).
+        boolean stale;
+        synchronized (collapsedContainers) {
+            stale = collapsedContainers.containsKey(itemView);
+        }
+        if (!stale) {
+            synchronized (collapsedGroups) {
+                stale = collapsedGroups.containsKey(itemView);
+            }
+        }
+        if (!stale) return;
         // Scan subtree (cap 200 nodes) for sponsored label.
         View foundLabel = null;
         String foundText = null;
@@ -2281,91 +4016,57 @@ public class InstagramHook {
             }
         }
         if (foundLabel == null) {
-            // Rebound to a normal post: restore if this row was a
-            // collapsed sponsored header group.
+            // 1.7fix13: NEVER collapse by adapter position.
+            // sponsoredPositions only grew, feed positions
+            // shift as units insert/load, and every row
+            // within 7 of a once-sponsored position got
+            // collapsed at bind -- short text rows were
+            // exempt (isHeaderLikeRow) but tall media rows
+            // were eaten, leaving stacked caption/date
+            // text (Zen 2026-12-24 recording). Position
+            // proximity is not ad proof. Ad body rows are
+            // collapsed by the header group expansion /
+            // sweep / tail-extend with label evidence.
+            // A row (re)bound to content with no ad label
+            // is normal until proven otherwise: restore
+            // any stale collapse state unconditionally
+            // (media rows carry no header text, so the old
+            // subtreeHasNormalHeader gate never restored
+            // recycled media rows).
+            boolean collapsed;
+            synchronized (collapsedContainers) {
+                collapsed = collapsedContainers.containsKey(itemView);
+            }
             boolean wasHeader;
             synchronized (collapsedGroups) {
                 wasHeader = collapsedGroups.containsKey(itemView);
             }
-            if (wasHeader) {
-                if (subtreeHasNormalHeader(itemView)) {
-                    restoreGroup(itemView);
-                }
-                return;
-            }
-            // Body row of a sponsored post bound after its header:
-            // collapse before draw (pre-draw, heights valid then).
-            boolean inSponsoredRange = false;
-            synchronized (sponsoredPositions) {
-                java.util.Set<Integer> set = sponsoredPositions.get(adapter);
-                if (set != null) {
-                    for (int d = 1; d <= 7; d++) {
-                        if (set.contains(position - d)) {
-                            inSponsoredRange = true; break;
-                        }
-                    }
-                }
-            }
-            if (inSponsoredRange) {
-                // test27: collapse already-attached/partially visible
-                // body rows synchronously at bind, before they can
-                // peek into the viewport; pre-draw below remains the
-                // fallback for rows whose height is not valid yet.
-                try {
-                    if (itemView.getHeight() > 0
-                            && (!isHeaderLikeRow(itemView)
-                                || subtreeHasStrongCta(itemView))
-                            && !isStoryRow(itemView)
-                            && collapseRow(itemView)) {
-                        diag("adblock bind body prehide pos=" + position);
-                    }
-                } catch (Throwable ignored) {}
-                itemView.post(new Runnable() {
-                    @Override public void run() {
-                        try {
-                            android.view.ViewTreeObserver vto =
-                                    itemView.getViewTreeObserver();
-                            if (vto != null && vto.isAlive()) {
-                                vto.addOnPreDrawListener(
-                                        new android.view.ViewTreeObserver
-                                                .OnPreDrawListener() {
-                                    @Override public boolean onPreDraw() {
-                                        try {
-                                            android.view.ViewTreeObserver o =
-                                                    itemView.getViewTreeObserver();
-                                            if (o != null && o.isAlive()) {
-                                                o.removeOnPreDrawListener(this);
-                                            }
-                                        } catch (Throwable ignored) {}
-                                        try {
-                                            if ((!isHeaderLikeRow(itemView)
-                                                    || subtreeHasStrongCta(itemView))
-                                                    && !isStoryRow(itemView)) {
-                                                if (collapseRow(itemView)) {
-                                                    diag("adblock bind body hide pos="
-                                                            + position);
-                                                }
-                                            }
-                                        } catch (Throwable ignored) {}
-                                        return true;
-                                    }
-                                });
-                            }
-                        } catch (Throwable ignored) {}
-                    }
-                });
-            } else {
-                // Recycled body row rebound to normal content.
-                boolean collapsed;
+            if (collapsed || wasHeader) {
+                diag("adblock bind recycle-restore ver=1.7fix45 pos="
+                        + position);
+                restoreGroup(itemView);
+                // restoreGroup only walks the group keyed
+                // by this row; if this row was a member of
+                // another group, clear its own state too.
                 synchronized (collapsedContainers) {
-                    collapsed = collapsedContainers.containsKey(itemView);
-                }
-                if (collapsed && subtreeHasNormalHeader(itemView)) {
-                    restoreGroup(itemView);
+                    if (collapsedContainers.containsKey(itemView)) {
+                        java.util.List<View> self =
+                                new ArrayList<View>();
+                        self.add(itemView);
+                        synchronized (collapsedGroups) {
+                            collapsedGroups.put(itemView, self);
+                        }
+                        restoreGroup(itemView);
+                    }
                 }
             }
             return;
         }
+        // 1.7fix25: label still present at bind = still an
+        // ad row; keep collapsed, sweep owns collapsing.
+        diag("adblock bind keep-collapsed ver=1.7fix45 label="
+                + foundText + " pos=" + position);
+        if (true) return;
         synchronized (sponsoredPositions) {
             java.util.Set<Integer> set = sponsoredPositions.get(adapter);
             if (set == null) {
@@ -2470,11 +4171,19 @@ public class InstagramHook {
             }
             row.setPadding(st.padLeft, st.padTop,
                     st.padRight, st.padBottom);
-            row.setVisibility(st.visibility);
+            try { row.setMinimumHeight(st.minHeight); }
+            catch (Throwable ignored) {}
+            // 1.7fix25: recycled normal row must come back
+            // fully: force VISIBLE (captured state may be
+            // GONE from a prior collapse cycle).
+            row.setVisibility(View.VISIBLE);
             synchronized (adPageHiddenAlpha) {
                 adPageHiddenAlpha.remove(row);
             }
-            try { row.setAlpha(st.alpha); } catch (Throwable ignored) {}
+            try { row.setAlpha(st.alpha > 0f ? st.alpha : 1f); } catch (Throwable ignored) {}
+            try { ViewGroup.LayoutParams lp2 = row.getLayoutParams();
+                  if (lp2 != null) row.setLayoutParams(lp2); } catch (Throwable ignored) {}
+            row.requestLayout();
             anyRestored = true;
         }
         // 1.6bug32: container itself may be alpha-hidden
@@ -2485,7 +4194,7 @@ public class InstagramHook {
             ((View) container.getParent()).requestLayout();
         }
         adViewRestored++;
-        if (adViewRestored <= 20 || adViewRestored % 10 == 0) {
+        if (adViewRestored <= 5 || adViewRestored % 50 == 0) {
             diag("adblock view-label restore #" + adViewRestored
                     + " container=" + container.getClass().getName()
                     + " rows=" + rows.size());
@@ -2511,7 +4220,15 @@ public class InstagramHook {
             try {
                 if (adLabelKind(text) <= 2) {
                     View c = findPostContainer(label);
-                    if (c != null && c.getHeight() > 800) hideAdPage(c);
+                    // 1.7fix38: never alpha-hide a tall
+                    // main-feed media row (normal post
+                    // blanked until watchdog); full-screen
+                    // Reels pages only.
+                    if (c != null && c.getHeight() > 800
+                            && !(c.getParent() instanceof ViewGroup
+                                && isMainFeedRv(
+                                    (ViewGroup) c.getParent())))
+                        hideAdPage(c);
                 }
             } catch (Throwable ignored) {}
             label.post(new Runnable() {
@@ -2584,6 +4301,38 @@ public class InstagramHook {
         return best;
     }
 
+    // 1.7fix17: Litho label views expose text only via
+    // reflective getText() (same drift as fix6 CTA). The
+    // suggested-users title/查看全部/关注 are Litho text,
+    // so viewHasExactText (TextView+cd only) never matched
+    // and fix10 never triggered (diag 06:09 card visible,
+    // no hide record). Generic reflected text, cached.
+    private static String reflectedText(View v) {
+        try {
+            if (v instanceof TextView) return null;
+            Class<?> c = v.getClass();
+            Object cached = getTextMethods.get(c);
+            java.lang.reflect.Method m;
+            if (cached != null) {
+                m = cached == NO_GET_TEXT ? null
+                        : (java.lang.reflect.Method) cached;
+            } else {
+                try { m = c.getMethod("getText"); }
+                catch (Throwable t) { m = null; }
+                if (m != null && !CharSequence.class
+                        .isAssignableFrom(m.getReturnType())) m = null;
+                getTextMethods.putIfAbsent(c,
+                        m == null ? NO_GET_TEXT : (Object) m);
+            }
+            if (m != null) {
+                Object t = m.invoke(v);
+                if (t instanceof CharSequence)
+                    return t.toString().trim();
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
     private static boolean viewHasExactText(View v, String want) {
         try {
             if (v instanceof TextView) {
@@ -2591,7 +4340,9 @@ public class InstagramHook {
                 if (t != null && want.equals(t.toString().trim())) return true;
             }
             CharSequence cd = v.getContentDescription();
-            return cd != null && want.equals(cd.toString().trim());
+            if (cd != null && want.equals(cd.toString().trim()))
+                return true;
+            return want.equals(reflectedText(v));
         } catch (Throwable ignored) { return false; }
     }
 
@@ -2752,8 +4503,20 @@ public class InstagramHook {
         return best;
     }
 
+    // 1.7fix9: a 9:16 sponsored row inside the home feed is
+    // 1920 tall in a 2048 MainFeedRecyclerView (>=0.9*rvH),
+    // so every height-only fullscreen test misrouted it to
+    // the Reels pager path (diag 12-24 05:30 repeated pager
+    // jump scrollBy, ad never collapsed). Feed rows always
+    // group-collapse; pager actions never touch MainFeed.
+    private static boolean isMainFeedRv(ViewGroup rv) {
+        return rv != null && rv.getClass().getName()
+                .contains("MainFeedRecyclerView");
+    }
+
     private static boolean jumpPagerPast(ViewGroup rv, View adChild,
             boolean forward, String why) {
+        if (isMainFeedRv(rv)) return false;
         try {
             View child = adChild != null
                     && adChild.getParent() == rv
@@ -2908,6 +4671,7 @@ public class InstagramHook {
     private static void watchPreloadedAdPage(final View container,
             final ViewGroup rv, final String label) {
         if (container == null || rv == null) return;
+        if (isMainFeedRv(rv)) return; // 1.7fix9 feed row, not a page
         // Hide first, even if already watching: identification
         // alone must make the page invisible before entry.
         hideAdPage(container);
@@ -3038,10 +4802,7 @@ public class InstagramHook {
 
     private static void collapseForLabelInner(final View label,
             final String labelText, final int attempt, final String source) {
-        boolean combinedPromo = "为你推荐".equals(labelText)
-                && "sweep".equals(source)
-                && viewHasExactText(label, labelText);
-        if (!combinedPromo && adLabelString(label) == null) {
+        if (adLabelString(label) == null) {
             // Rebound already: undo any synchronous alpha
             // hide so the normal post is not left blank.
             try {
@@ -3053,7 +4814,7 @@ public class InstagramHook {
         // 1.6bug32: common entry gate -- weak CTA alone
         // never collapses/skips, whichever path found it
         // (setText / sweep / bind / reels-scan).
-        if (!combinedPromo && adLabelKind(labelText) == 2
+        if (adLabelKind(labelText) == 2
                 && !isStrongAdLabel(labelText)) {
             try {
                 View c = findPostContainer(label);
@@ -3085,11 +4846,26 @@ public class InstagramHook {
             }
             return;
         }
+        // 1.7fix3: joined-count subtitle alone is not
+        // proof; require the exact Threads header in the
+        // same container (sweep re-hits once both bound).
+        if (isThreadsJoinedLabel(labelText)
+                && !threadsHeaderNear(label, container)) {
+            restoreAdPageAlpha(container);
+            return;
+        }
+        // 1.7fix8: 可能认识 alone is not proof; require
+        // the cross-promo companion in the same container.
+        if (("可能认识".equals(labelText)
+                || "People you may know".equalsIgnoreCase(labelText))
+                && !pymkCompanionNear(label, container)) {
+            restoreAdPageAlpha(container);
+            return;
+        }
         // CTA/cross-promo gate: only collapse plausible feed cards
         // (near full width; cross-promo header needs a tall card),
         // never unrelated small UI.
-        int kind = combinedPromo ? 3
-                : adLabelKind(adLabelString(label));
+        int kind = adLabelKind(adLabelString(label));
         if (kind >= 2) {
             View root = container.getRootView();
             int rootW = root != null ? root.getWidth() : 0;
@@ -3130,7 +4906,7 @@ public class InstagramHook {
                 && container.getParent().getClass().getName()
                         .contains("RecyclerView")) {
             ViewGroup rv = (ViewGroup) container.getParent();
-            if (rv.getHeight() > 0
+            if (!isMainFeedRv(rv) && rv.getHeight() > 0
                     && container.getHeight() >= rv.getHeight() * 0.9f) {
                 // 1.6bug24: preloaded prev/next Reels page
                 // (setText/sweep can bind it off-screen): never
@@ -3209,9 +4985,118 @@ public class InstagramHook {
                 && container.getParent().getClass().getName()
                         .contains("RecyclerView")) {
             ViewGroup rv3 = (ViewGroup) container.getParent();
-            if (rv3.getHeight() > 0
+            if (!isMainFeedRv(rv3) && rv3.getHeight() > 0
                     && container.getHeight() >= rv3.getHeight() * 0.9f) {
                 restoreAdPageAlpha(container);
+                return;
+            }
+        }
+        // 1.7fix38 SAFE MODE (Zen 12-24 18:28): a tall
+        // feed row (>400) is media; a sponsored/CTA label
+        // scanned inside it (diag hide heights=[1920] /
+        // [1440]) must never collapse the whole row --
+        // that ate aneh.oppa's normal media. Only short
+        // label rows (header/CTA) collapse. Full-screen
+        // Reels pages already returned above (skip path
+        // unchanged); kind-3 cross-promo cards (Threads
+        // 1562 / PYMK, exact-companion gated) unaffected.
+        // Ad media residue acceptable, eaten normal
+        // media is not.
+        if (kind <= 2 && container.getHeight() > 400) {
+            restoreAdPageAlpha(container);
+            if (System.currentTimeMillis() - lastAdSkipLogAt > 5000) {
+                lastAdSkipLogAt = System.currentTimeMillis();
+                diag("adblock tall-row skip ver=1.7fix45 label="
+                        + labelText + " source=" + source
+                        + " h=" + container.getHeight());
+            }
+            return;
+        }
+        // 1.7fix13: ad feedback card sits BELOW the ad
+        // (media row, maybe CTA/actions/caption rows,
+        // then this card). Generic kind-1 expansion walks
+        // DOWN and would eat the next post; walk UP
+        // instead: short ad-tail rows, then the tall
+        // media row, stop there (never above the media,
+        // the row above it can be the previous post's
+        // date/caption). No tall row within reach =
+        // collapse the card alone, fail-open.
+        // 1.7fix25 SAFE MODE (Zen: normal posts first):
+        // feedback walk-up DISABLED; card row alone
+        // collapses via the single-row path below.
+        if (false && isAdFeedbackLabel(labelText)
+                // Card-only row; a tall container already
+                // holds the media, walking up from it
+                // would eat the previous post.
+                && container.getHeight() <= 400
+                && container.getParent() instanceof ViewGroup
+                && container.getParent().getClass().getName()
+                        .contains("RecyclerView")) {
+            ViewGroup rv = (ViewGroup) container.getParent();
+            int idx = rv.indexOfChild(container);
+            if (idx >= 0) {
+                java.util.List<View> rows =
+                        new ArrayList<View>();
+                rows.add(container);
+                int shortUp = 0;
+                for (int j = idx - 1;
+                        j >= 0 && rows.size() < 6; j--) {
+                    View sib = rv.getChildAt(j);
+                    if (sib == null || isStoryRow(sib)) break;
+                    boolean already;
+                    synchronized (collapsedContainers) {
+                        already = collapsedContainers
+                                .containsKey(sib);
+                    }
+                    int h = sib.getHeight();
+                    if (!already && h > 400) {
+                        rows.add(0, sib); // ad media row
+                        break;
+                    }
+                    if (already) {
+                        // Tail/media already collapsed by
+                        // the sponsored path; keep walking
+                        // up in case the media is still up.
+                        rows.add(0, sib);
+                        if (h > 400) break;
+                        continue;
+                    }
+                    if (h <= 0) break;
+                    // Short row above the card: ad tail
+                    // (CTA/actions/caption) only. A post
+                    // header subtitle means we crossed
+                    // into another post -- stop, exclude.
+                    if (subtreeHasExactText(sib, "为你推荐")
+                            || subtreeHasExactText(sib, "原创音频")
+                            || subtreeHasExactText(sib,
+                                    "Original audio")) break;
+                    if (shortUp >= 3) break;
+                    shortUp++;
+                    rows.add(0, sib);
+                    // Sponsored header reached: whole ad
+                    // accounted for, stop above it.
+                    if (subtreeHasAdKind(sib, 1)) break;
+                }
+                StringBuilder heights = new StringBuilder();
+                boolean anyNew = false;
+                for (View row : rows) {
+                    if (heights.length() > 0) heights.append(',');
+                    heights.append(row.getHeight());
+                    if (collapseRow(row)) anyNew = true;
+                }
+                synchronized (collapsedGroups) {
+                    collapsedGroups.put(container, rows);
+                    provenGroups.put(rows, Boolean.TRUE);
+                }
+                if (anyNew) rv.requestLayout();
+                if (!anyNew) return;
+                adViewHidden++;
+                diag("adblock feedback-card hide #"
+                        + adViewHidden
+                        + " label=" + labelText
+                        + " source=" + source
+                        + " rows=" + rows.size()
+                        + " heights=[" + heights + "]");
                 return;
             }
         }
@@ -3219,7 +5104,9 @@ public class InstagramHook {
                 && ("详细了解".equals(labelText)
                     || "立即安装".equals(labelText)
                     || "获取应用".equals(labelText));
-        if (standaloneCta
+        // 1.7fix25 SAFE MODE: CTA neighbor tail
+        // DISABLED; CTA row alone collapses below.
+        if (false && standaloneCta
                 && container.getParent() instanceof ViewGroup
                 && container.getParent().getClass().getName()
                         .contains("RecyclerView")) {
@@ -3273,8 +5160,12 @@ public class InstagramHook {
         // gap); stop at story or the next post header.
         java.util.List<View> rows = new ArrayList<View>();
         rows.add(container);
-        boolean expandGroup = kind == 1 || kind == 3
-                || (kind == 2 && "获取应用".equals(labelText));
+        // 1.7fix25 SAFE MODE: initial group expansion
+        // DISABLED. Only the row containing the label
+        // itself collapses; neighbor rows (media/tail)
+        // are never taken. Ad residue acceptable,
+        // eaten normal posts are not (Zen 12-24).
+        boolean expandGroup = false;
         if (expandGroup
                 && container.getParent() instanceof ViewGroup
                 && container.getParent().getClass().getName()
@@ -3282,28 +5173,65 @@ public class InstagramHook {
             ViewGroup rv = (ViewGroup) container.getParent();
             int idx = rv.indexOfChild(container);
             if (idx >= 0) {
-                boolean seenMedia = false;
+                // 1.7fix9: container itself may be the tall
+                // media row (header overlaid, 1920); then the
+                // CTA/actions/caption tail must still expand.
+                boolean seenMedia = container.getHeight() > 400;
                 int shortTail = 0;
                 int maxRows = kind == 3 ? 5 : 7;
                 for (int j = idx + 1;
                         j < rv.getChildCount() && rows.size() < maxRows; j++) {
                     View sib = rv.getChildAt(j);
                     if (sib == null || isStoryRow(sib)) break;
-                    boolean cta = subtreeHasStrongCta(sib);
+                    // 1.7fix13: unmeasured row (h=0, not yet
+                    // laid out) cannot be classified as
+                    // header/media/tail; expanding over it
+                    // can eat the next normal post. Stop;
+                    // sweep re-hits once heights are valid.
+                    if (sib.getHeight() <= 0) {
+                        boolean already;
+                        synchronized (collapsedContainers) {
+                            already = collapsedContainers
+                                    .containsKey(sib);
+                        }
+                        if (!already) break;
+                    }
+                    // 1.7fix25: inside a kind-1 proven
+                    // group a weak CTA （联系我们） is
+                    // this ad's tail, not a header.
+                    boolean cta = subtreeHasStrongCta(sib)
+                            || (kind == 1
+                                && subtreeHasAnyCta(sib));
                     if (!cta && isNextPostHeader(sib)) break;
                     if (kind != 3 && !cta && isHeaderLikeRow(sib)) {
                         // Before media: next post. After media:
-                        // allow actions/caption/date/comments
-                        // (4 short rows), then next header.
-                        if (!seenMedia || shortTail >= 4) break;
+                        // allow caption/date header-like rows
+                        // only while shortTail < 2 (1.7fix25:
+                        // cap was 4, so an ordinary next-post
+                        // header whose avatar cd had not bound
+                        // yet was eaten as ad tail, leaving
+                        // normal media headless -- hkepc /
+                        // by_togawa_farm, Zen 12-24 17:38).
+                        // CTA/actions rows are not header-like
+                        // (CTA recognised above, actions h>220
+                        // or counts-only), so a real ad tail
+                        // CTA+actions+caption+date still fits.
+                        if (!seenMedia || shortTail >= 2) break;
                         shortTail++;
                     } else if (sib.getHeight() > 400) {
                         // 1.6bug17: a second tall row is the
                         // next post's media (diag rows=6 ate a
                         // 1920 normal post); never expand past
                         // this post's own media.
-                        if (seenMedia) break;
-                        seenMedia = true;
+                        // 1.7fix18: except one long-caption
+                        // row after media+actions (kind-1
+                        // proven group only).
+                        if (seenMedia) {
+                            if (!(kind == 1 && shortTail >= 1
+                                    && isLongCaptionRow(sib)))
+                                break;
+                            shortTail++;
+                        } else seenMedia = true;
                     } else if (seenMedia && sib.getHeight() > 0
                             && sib.getHeight() <= 400 && !cta) {
                         shortTail++;
@@ -3320,8 +5248,17 @@ public class InstagramHook {
             heights.append(row.getHeight());
             if (collapseRow(row)) anyNew = true;
         }
+        // 1.7fix25: fix21 adjacent-group merge REVERTED.
+        // Merged groups widen first/last child span across
+        // intervening rows as RV recycles; orphan childspan
+        // then eats normal media between collapsed rows
+        // (Zen 12-24 17:33 white post, no sound). Fragmented
+        // groups leak an orphan at worst; eaten normal
+        // media is not acceptable.
         synchronized (collapsedGroups) {
             collapsedGroups.put(container, rows);
+            if (kind == 1)
+                provenGroups.put(rows, Boolean.TRUE);
         }
         if (anyNew && container.getParent() instanceof View) {
             ((View) container.getParent()).requestLayout();
@@ -3428,6 +5365,7 @@ public class InstagramHook {
         ViewGroup.LayoutParams lp = row.getLayoutParams();
         st.hasParams = lp != null;
         st.height = lp != null ? lp.height : 0;
+        st.measuredHeight = row.getHeight();
         if (lp instanceof ViewGroup.MarginLayoutParams) {
             ViewGroup.MarginLayoutParams mlp =
                     (ViewGroup.MarginLayoutParams) lp;
@@ -3440,6 +5378,7 @@ public class InstagramHook {
         st.padBottom = row.getPaddingBottom();
         st.padLeft = row.getPaddingLeft();
         st.padRight = row.getPaddingRight();
+        try { st.minHeight = row.getMinimumHeight(); } catch (Throwable ignored) {}
         synchronized (collapsedContainers) {
             if (collapsedContainers.containsKey(row)) return false;
             collapsedContainers.put(row, st);
@@ -3524,6 +5463,23 @@ public class InstagramHook {
                             || kind == 1 || kind == 3) {
                         return true;
                     }
+                    // 1.7fix25: ordinary header rows carry
+                    // avatar / more-actions content
+                    // descriptions (diag 06:26 tail-probe
+                    // texts=[...|oh_hayao的头像|可对这篇
+                    // 帖子采取的更多操作]) but no rotating
+                    // subtitle, so the check above missed
+                    // them and tail-extend ate a 143-high
+                    // next-post header (06:26:50 rows=2
+                    // [338,143]), splicing two posts.
+                    // Actions/caption rows never carry
+                    // these markers.
+                    if (t.contains("的头像")
+                            || t.contains("更多操作")
+                            || t.toLowerCase(Locale.US)
+                                    .contains("more options")) {
+                        return true;
+                    }
                 }
                 if (v instanceof ViewGroup) {
                     ViewGroup g = (ViewGroup) v;
@@ -3559,6 +5515,36 @@ public class InstagramHook {
                 String l = anyViewLabel(v);
                 if (l != null && adLabelKind(l) == 2
                         && isStrongAdLabel(l)) return true;
+                if (v instanceof ViewGroup) {
+                    ViewGroup g = (ViewGroup) v;
+                    for (int i = g.getChildCount() - 1; i >= 0; i--)
+                        stack.push(g.getChildAt(i));
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    // 1.7fix25: any exact CTA incl. weak ones
+    // (联系我们/Contact us). Weak CTA alone is never
+    // ad proof (1.6bug32); this is only consulted
+    // inside an already-proven sponsored group, where
+    // the CTA row is the ad's own tail (diag 12-24
+    // 17:38:16 hide [143,1437], tail-probe h=121
+    // texts=[] proven=true media=true: the 联系我们
+    // bar bound late, strong-CTA check refused it,
+    // CTA+actions+caption stayed visible).
+    private static boolean subtreeHasAnyCta(View root) {
+        try {
+            java.util.ArrayDeque<View> stack =
+                    new java.util.ArrayDeque<View>();
+            stack.push(root);
+            int budget = 200;
+            while (!stack.isEmpty() && budget-- > 0) {
+                View v = stack.pop();
+                String l = anyViewLabel(v);
+                if (l != null && adLabelKind(l) == 2)
+                    return true;
                 if (v instanceof ViewGroup) {
                     ViewGroup g = (ViewGroup) v;
                     for (int i = g.getChildCount() - 1; i >= 0; i--)
@@ -3689,6 +5675,14 @@ public class InstagramHook {
                 if (c != null && adLabelKind(c) != 0)
                     return c.toString().trim();
             }
+            // 1.7fix6: drift vs anyViewLabel -- Litho CTA
+            // rows expose the label only via reflective
+            // getText() (diag 12-24 05:08 reels scan saw
+            // 立即安装 childH=121 repeatedly while the feed
+            // sweep never hid the CTA row). Same cached
+            // reflection, non-TextView only.
+            if (!(v instanceof TextView))
+                return reflectedGetTextLabel(v);
         } catch (Throwable ignored) {}
         return null;
     }
@@ -3706,7 +5700,7 @@ public class InstagramHook {
         for (View root : roots) {
             if (root.getVisibility() != View.VISIBLE) continue;
             java.util.List<ViewGroup> recyclers = new ArrayList<ViewGroup>();
-            findRecyclerViews(root, recyclers, new int[]{3000});
+            findRecyclerViews(root, recyclers, new int[]{1500}); // 1.7fix45 perf
             for (ViewGroup rv : recyclers) {
                 if (rv.isShown() && rv.getWidth() > 0 && rv.getHeight() > 0
                         && rv.getChildCount() > 0) {
@@ -3720,6 +5714,10 @@ public class InstagramHook {
         reelsWindowScan(roots, visible);
         if (visible.isEmpty()) return; // no feed on screen: skip scan
         for (ViewGroup rv : visible) {
+            discoverBindHook(rv); // 1.7fix25 restore-only
+            sweepFeedProbe(rv); // 1.7fix38 probe only
+            installLithoPreDraw(rv); // 1.7fix38 anti-flash
+            sweepLithoAdGroups(rv); // 1.7fix38 key grouping
             // 1.6bug12 signature skip: unchanged scroll/children
             // means the same rows were already swept; async label
             // binds are covered by the setText hook.
@@ -3793,12 +5791,12 @@ public class InstagramHook {
                 if (!restoredChild) {
                     synchronized (lastChildScanAt) {
                         Long prev = lastChildScanAt.get(child);
-                        if (prev != null && nowMs - prev < 1200) continue;
+                        if (prev != null && nowMs - prev < 2000) continue; // 1.7fix45 perf
                         lastChildScanAt.put(child, nowMs);
                     }
                 }
                 scanChildSubtree(child, new int[]{
-                        child.getHeight() >= rvH * 0.9f ? 2500 : 200});
+                        child.getHeight() >= rvH * 0.9f ? 2500 : 140});
             }
         }
     }
@@ -3918,10 +5916,17 @@ public class InstagramHook {
             View v = stack.pop();
             if (v != root && v.getVisibility() != View.VISIBLE) continue;
             String label = anyViewLabel(v);
+            if (label == null && v instanceof TextView) {
+                CharSequence raw = ((TextView) v).getText();
+                if (raw != null) label = raw.toString().trim();
+            }
             if (label != null) {
                 int kind = adLabelKind(label);
                 if (kind == 1 && labelOnScreen(v)) sponsored = true;
-                if (kind == 3 && labelOnScreen(v)) suggested = true;
+                if (labelOnScreen(v) && (label.equals("为你精选")
+                        || label.equalsIgnoreCase("Suggested for you")
+                        || label.equalsIgnoreCase("Suggested")))
+                    suggested = true;
             }
             if (v != root && !(v instanceof TextView)) {
                 int w = v.getWidth(), h = v.getHeight();
@@ -4340,6 +6345,23 @@ public class InstagramHook {
 
     private static void reelsWindowScan(List<View> roots,
             java.util.List<ViewGroup> visibleRvs) {
+        // 1.7fix45 perf: pure main-feed screen is handled by
+        // the RV sweep + key pre-draw; the full-window label
+        // scan (3000-node budget, reflective getText per
+        // node) every 300ms was the biggest remaining
+        // main-thread tax while scrolling the feed. Scan
+        // only when a non-feed RV is visible or no RV at
+        // all (grid/overlay ad pages keep their path).
+        if (!visibleRvs.isEmpty()) {
+            boolean onlyFeed = true;
+            for (ViewGroup rv : visibleRvs) {
+                if (!rv.getClass().getName().contains("MainFeed")) {
+                    onlyFeed = false;
+                    break;
+                }
+            }
+            if (onlyFeed) return;
+        }
         long now = System.currentTimeMillis();
         // 1.6bug25: 900ms throttle made the skip land ~1-3s
         // after the ad page was already on screen (diag
@@ -4421,6 +6443,12 @@ public class InstagramHook {
                                     + " rvH=" + rv.getHeight()
                                     + " labelOnScreen=" + labelOnScreen(v));
                         }
+                        // 1.7fix9: tall feed row, not a preloaded
+                        // page: group-collapse it here.
+                        if (isMainFeedRv(rv)) {
+                            collapseForLabel(v, label, 0, "feed-scan");
+                            return;
+                        }
                         // 1.6bug32: weak CTA on a preloaded
                         // normal page must not alpha-hide/skip it.
                         if (isStrongAdLabel(label))
@@ -4460,6 +6488,7 @@ public class InstagramHook {
             diag("adblock reels scan nodes=" + nodes
                     + " rvs=[" + rvInfo + "] no-label "
                     + pandoStats());
+            if (PROBE_MODE) probeCurrentMediaAdFields();
         }
     }
 
@@ -4487,10 +6516,511 @@ public class InstagramHook {
         }
     }
 
+    // 1.7fix6: CTA/actions/caption rows can bind AFTER the
+    // sponsored header+media group already collapsed (diag
+    // 12-24 05:08 hide rows=2 heights=[143,1080], then the
+    // 立即安装 CTA row + actions + caption stayed visible).
+    // Extend the group over a late-bound tail: first row
+    // must carry a strong CTA (proof it belongs to the ad),
+    // then up to 3 short rows, stopping at story/next-post
+    // header/tall media. No strong CTA = no extension, so
+    // a normal post below a collapsed ad is never eaten.
+    // 1.7fix13: actions row = short row whose visible
+    // texts are only counts (246 / 5) or action content
+    // descriptions; a header/caption row carries a
+    // username or sentence and never qualifies.
+    private static boolean isActionsRow(View row) {
+        try {
+            if (row.getHeight() <= 0 || row.getHeight() > 400)
+                return false;
+            java.util.ArrayDeque<View> stack =
+                    new java.util.ArrayDeque<View>();
+            stack.push(row);
+            int budget = 200;
+            boolean sawCount = false;
+            boolean sawActionCd = false;
+            while (!stack.isEmpty() && budget-- > 0) {
+                View v = stack.pop();
+                CharSequence cd = v.getContentDescription();
+                if (cd != null) {
+                    String t = cd.toString().trim();
+                    if (t.equals("赞") || t.equals("喜欢")
+                            || t.equals("评论") || t.equals("分享")
+                            || t.equals("收藏") || t.equals("转发")
+                            || t.equalsIgnoreCase("Like")
+                            || t.equalsIgnoreCase("Comment")
+                            || t.equalsIgnoreCase("Share")
+                            || t.equalsIgnoreCase("Save")
+                            || t.equalsIgnoreCase("Repost"))
+                        sawActionCd = true;
+                }
+                if (v instanceof TextView) {
+                    CharSequence cs = ((TextView) v).getText();
+                    if (cs != null) {
+                        String t = cs.toString().trim();
+                        if (!t.isEmpty()) {
+                            if (t.matches("[0-9][0-9,.]*[KkMm万亿]?"))
+                                sawCount = true;
+                            else return false;
+                        }
+                    }
+                }
+                String rt = reflectedText(v);
+                if (rt != null && !rt.isEmpty()) {
+                    if (rt.matches("[0-9][0-9,.]*[KkMm万亿]?"))
+                        sawCount = true;
+                    else return false;
+                }
+                if (v instanceof ViewGroup) {
+                    ViewGroup g = (ViewGroup) v;
+                    for (int i = g.getChildCount() - 1; i >= 0; i--)
+                        stack.push(g.getChildAt(i));
+                }
+            }
+            return sawCount || sawActionCd;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static final java.util.WeakHashMap<java.util.List<View>, Boolean>
+            tailProbeLogged =
+            new java.util.WeakHashMap<java.util.List<View>, Boolean>();
+
+    // 1.7fix13 probe: short row after a collapsed ad
+    // group that we refused to extend over (evidence
+    // insufficient). Log its texts once per group so
+    // the next diag proves what the tail actually is.
+    private static void probeTailRow(java.util.List<View> grp,
+            View sib, boolean provenAd, boolean mediaCollapsed) {
+        try {
+            if (sib.getHeight() <= 0 || sib.getHeight() > 400)
+                return;
+            synchronized (tailProbeLogged) {
+                if (tailProbeLogged.containsKey(grp)) return;
+                tailProbeLogged.put(grp, Boolean.TRUE);
+            }
+            StringBuilder texts = new StringBuilder();
+            java.util.ArrayDeque<View> stack =
+                    new java.util.ArrayDeque<View>();
+            stack.push(sib);
+            int budget = 120;
+            while (!stack.isEmpty() && budget-- > 0
+                    && texts.length() < 200) {
+                View v = stack.pop();
+                CharSequence cs = null;
+                if (v instanceof TextView)
+                    cs = ((TextView) v).getText();
+                if (cs == null) cs = v.getContentDescription();
+                if (cs != null) {
+                    String t = cs.toString().trim();
+                    if (!t.isEmpty()) {
+                        if (texts.length() > 0) texts.append('|');
+                        texts.append(t.length() > 40
+                                ? t.substring(0, 40) : t);
+                    }
+                }
+                if (v instanceof ViewGroup) {
+                    ViewGroup g = (ViewGroup) v;
+                    for (int i = g.getChildCount() - 1; i >= 0; i--)
+                        stack.push(g.getChildAt(i));
+                }
+            }
+            diag("adblock tail-probe ver=1.7fix45 proven=" + provenAd
+                    + " media=" + mediaCollapsed
+                    + " actions=" + isActionsRow(sib) + " h="
+                    + sib.getHeight() + " texts=[" + texts + "]");
+        } catch (Throwable ignored) {}
+    }
+
+    private static void extendCollapsedTail(View child,
+            java.util.List<View> grp) {
+        try {
+            if (grp == null || grp.isEmpty()) return;
+            // 1.7fix25 SAFE MODE: tail-extend and orphan
+            // recovery DISABLED, probe only. Adjacency /
+            // span / actions-first evidence kept eating
+            // normal header/media rows (fix23 diag
+            // tail-extend [121,286], spaceeves/sogi_wang/
+            // swissmici eaten). Never collapse here.
+            synchronized (orphanProbeLogged) {
+                if (!orphanProbeLogged.containsKey(grp)) {
+                    orphanProbeLogged.put(grp, Boolean.TRUE);
+                    diag("adblock safe-probe ver=1.7fix45"
+                            + " grpRows=" + grp.size()
+                            + " tail-extend=off orphan=off");
+                }
+            }
+            if (grp.size() >= 0) return; // safe mode
+            // 1.7fix16: anchor = last group row ONLY,
+            // and it must still be collapse-registered.
+            // fix15 anchored on the highest-index attached
+            // group row: recycled group rows reattach inside
+            // normal posts, so extend ran from inside a
+            // normal post. Detached/unregistered anchor =
+            // fail open, never extend.
+            View last = grp.get(grp.size() - 1);
+            synchronized (collapsedContainers) {
+                if (!collapsedContainers.containsKey(last))
+                    return;
+            }
+            if (!(last.getParent() instanceof ViewGroup)
+                    || !last.getParent().getClass().getName()
+                            .contains("RecyclerView")) return;
+            ViewGroup rv = (ViewGroup) last.getParent();
+            int idx = rv.indexOfChild(last);
+            if (idx < 0) return;
+            // 1.7fix13: diag 12-24 05:49 hide rows=2
+            // [143,1080] / rows=1 [1920] left actions+
+            // caption visible: tail rows bind after the
+            // group collapsed and carry no CTA (Wanlihui
+            // ad), so the CTA-first rule never extended.
+            // A proven ad group (kind-1/feedback label in
+            // a collapsed row + collapsed tall media) may
+            // extend over an actions-first tail: actions
+            // row (counts/icons only) cannot be a post
+            // header, and rows after it up to the next
+            // header/story/tall row are this ad's caption/
+            // date. No actions/CTA first row = no extend
+            // (next post header is never eaten), probe-log
+            // the row once per group instead.
+            boolean provenAd;
+            synchronized (collapsedGroups) {
+                provenAd = provenGroups.containsKey(grp);
+            }
+            boolean mediaCollapsed = false;
+            for (View r : grp) {
+                if (subtreeHasAdKind(r, 1)) provenAd = true;
+                synchronized (collapsedContainers) {
+                    CollapsedState st = collapsedContainers.get(r);
+                    if (st != null && (st.height > 400
+                            || st.measuredHeight > 400))
+                        mediaCollapsed = true;
+                }
+                if (r.getHeight() > 400) mediaCollapsed = true;
+            }
+            // 1.7fix19: orphan ad media (Zen 12-24 06:24
+            // two headless media rows stacked, tap opens
+            // ad landing page). Diag 06:23:33 hide rows=4
+            // [143,0,0,338]: media row was 0-height /
+            // unmeasured at collapse, bound later as a
+            // tall row INSIDE the group span (between
+            // collapsed header and caption), never after
+            // the group end where tail-extend looks.
+            // Adjacency + 0-height placeholder does NOT
+            // distinguish: the 06:03 mis-eat group was
+            // [143,0,0,286], identical structure, and the
+            // adjacent tall row was normal media. The
+            // distinguishing evidence is adapter position:
+            // the ad's own media row carries a position
+            // strictly inside the proven group's position
+            // span; the next normal post's media position
+            // is after the whole span. Gate: proven group
+            // + a group row collapsed at measuredHeight 0
+            // (placeholder) + tall row between first/last
+            // group child index + its adapter position
+            // inside the group span + next row is a
+            // collapsed group row / actions / next header.
+            // Any element missing = probe, never collapse.
+            if (provenAd) {
+                boolean zeroPlaceholder = false;
+                int firstIdx = Integer.MAX_VALUE, lastIdx = -1;
+                int minPos = Integer.MAX_VALUE, maxPos = -1;
+                for (View r : grp) {
+                    synchronized (collapsedContainers) {
+                        CollapsedState st =
+                                collapsedContainers.get(r);
+                        if (st != null && st.measuredHeight == 0)
+                            zeroPlaceholder = true;
+                    }
+                    if (r.getParent() == rv) {
+                        int ri = rv.indexOfChild(r);
+                        if (ri >= 0) {
+                            firstIdx = Math.min(firstIdx, ri);
+                            lastIdx = Math.max(lastIdx, ri);
+                            int rp = childAdapterPos(rv, r);
+                            if (rp >= 0) {
+                                minPos = Math.min(minPos, rp);
+                                maxPos = Math.max(maxPos, rp);
+                            }
+                        }
+                    }
+                }
+                if (lastIdx > firstIdx) {
+                    for (int j = firstIdx + 1; j < lastIdx; j++) {
+                        View sib = rv.getChildAt(j);
+                        if (sib == null || sib.getHeight() <= 400)
+                            continue;
+                        synchronized (collapsedContainers) {
+                            if (collapsedContainers
+                                    .containsKey(sib)) continue;
+                        }
+                        int sp = childAdapterPos(rv, sib);
+                        View after = j + 1 < rv.getChildCount()
+                                ? rv.getChildAt(j + 1) : null;
+                        boolean afterOk = after == null
+                                || grp.contains(after)
+                                || isActionsRow(after)
+                                || isNextPostHeader(after)
+                                || isStoryRow(after);
+                        // 1.7fix25: splice root cause was
+                        // tail-extend eating a header row
+                        // (diag fix18 06:26:50 [338,143]),
+                        // not this span gate (fix19 was not
+                        // installed). Span gate retained;
+                        // header markers now recognised by
+                        // isNextPostHeader above.
+                        // 1.7fix25: Litho rows often have
+                        // adapter pos -1 (1.6bug41), making
+                        // the span test silently never pass
+                        // and never probe (diag 06:41 no
+                        // orphan-probe). Child index strictly
+                        // between collapsed group rows is the
+                        // same ordering evidence; a tall row
+                        // AFTER the group end is still never
+                        // taken (fix16 mis-eat).
+                        boolean posInside = sp > minPos
+                                && sp < maxPos;
+                        boolean posUnknown = sp < 0
+                                || maxPos <= minPos;
+                        // 1.7fix25: childspan fallback
+                        // REVERTED. posUnknown (Litho pos -1,
+                        // the common case) + child index
+                        // between recycled group rows is not
+                        // proof; normal media sits there too.
+                        // Strict adapter-pos-inside only;
+                        // otherwise probe, never collapse.
+                        // 1.7fix25: orphan-media collapse
+                        // DISABLED, probe only. Group rows
+                        // recycle; their adapter positions
+                        // can bracket a normal post's media
+                        // pos, so posInside is not proof
+                        // either (normal media eaten,
+                        // Zen 12-24 17:38, no orphan-hide
+                        // in diag but no other fix22 path
+                        // accounts for it). Leak an orphan
+                        // ad over eating normal media.
+                        if (false && zeroPlaceholder && afterOk
+                                && posInside
+                                && !isNextPostHeader(sib)
+                                && !isStoryRow(sib)) {
+                            collapseRow(sib);
+                            grp.add(sib);
+                            rv.requestLayout();
+                            diag("adblock orphan-media hide"
+                                    + " ver=1.7fix45 h="
+                                    + sib.getHeight() + " pos="
+                                    + sp + " span=[" + minPos
+                                    + "," + maxPos + "] idx=" + j
+                                    + " grpIdx=[" + firstIdx
+                                    + "," + lastIdx + "] via="
+                                    + (posInside ? "pos"
+                                            : "childspan"));
+                        } else {
+                            synchronized (orphanProbeLogged) {
+                                if (!orphanProbeLogged
+                                        .containsKey(grp)) {
+                                    orphanProbeLogged.put(grp,
+                                            Boolean.TRUE);
+                                    diag("adblock orphan-probe"
+                                            + " ver=1.7fix45 h="
+                                            + sib.getHeight()
+                                            + " pos=" + sp
+                                            + " span=[" + minPos
+                                            + "," + maxPos + "]"
+                                            + " zero="
+                                            + zeroPlaceholder
+                                            + " afterOk="
+                                            + afterOk
+                                            + " idx=" + j
+                                            + " grpIdx=[" + firstIdx
+                                            + "," + lastIdx + "]");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            java.util.List<View> tail = new ArrayList<View>();
+            int shortTail = 0;
+            boolean sawCta = false;
+            for (int j = idx + 1;
+                    j < rv.getChildCount() && tail.size() < 5; j++) {
+                View sib = rv.getChildAt(j);
+                if (sib == null || isStoryRow(sib)
+                        || isNextPostHeader(sib)) break;
+                synchronized (collapsedContainers) {
+                    if (collapsedContainers.containsKey(sib))
+                        continue;
+                }
+                // 1.7fix25: weak CTA （联系我们） counts
+                // as tail CTA only in a proven group with
+                // collapsed media; alone it proves nothing.
+                boolean cta = subtreeHasStrongCta(sib)
+                        || (provenAd && mediaCollapsed
+                            && subtreeHasAnyCta(sib));
+                // 1.7fix14: header collapsed before the
+                // media row bound/measured (initial group
+                // stopped at the unmeasured row), then the
+                // tall media binds right after the group
+                // with no header/actions of its own --
+                // headless ad media left between posts
+                // (Zen 12-24 05:55 Xingyun VPN screenshot).
+                // A proven ad group with NO collapsed
+                // media yet may take exactly one directly
+                // adjacent tall row as its media: RV child
+                // order puts the ad media next, a normal
+                // post would interpose its header row
+                // (isNextPostHeader above). Media already
+                // collapsed = tall row is the next post,
+                // never take it. Orphan tall row with no
+                // proven group is never guessed at.
+                if (tail.isEmpty() && sib.getHeight() > 400) {
+                    // 1.7fix16: fix14 header-only media take
+                    // also REVERTED, same evidence: diag
+                    // 06:03:08 hide rows=4 [143,0,0,286]
+                    // (no collapsed media) then tail-extend
+                    // [1080] ate normal media, tail-probe =
+                    // that post's actions. Single-row normal
+                    // posts interpose NO header row, so an
+                    // adjacent tall row is never proof.
+                    // 1.7fix16: orphan-media take REVERTED.
+                    // Diag 12-24 06:02-06:03: complete ad
+                    // hide rows=5, then tail-extend [1920] /
+                    // [1080] ate the next NORMAL post media,
+                    // tail-probe showing that post's actions
+                    // (288/17h, 18.5w/10-3). A single-row
+                    // normal post (header overlaid on media)
+                    // has no separate header row and actions
+                    // right below -- indistinguishable from
+                    // headless ad media by adjacency. Adjacency
+                    // is not proof; a leaked orphan ad is
+                    // acceptable, eaten normal media is not.
+                    // 1.7fix25: probe once per proven group
+                    // so diag proves whether the adjacent
+                    // tall row is orphan media or next post.
+                    if (provenAd) {
+                        synchronized (orphanProbeLogged) {
+                            if (!orphanProbeLogged
+                                    .containsKey(grp)) {
+                                orphanProbeLogged.put(grp,
+                                        Boolean.TRUE);
+                                diag("adblock orphan-probe"
+                                        + " ver=1.7fix45 adjacent"
+                                        + " h=" + sib.getHeight()
+                                        + " pos="
+                                        + childAdapterPos(rv, sib)
+                                        + " mediaCollapsed="
+                                        + mediaCollapsed
+                                        + " grpRows="
+                                        + grp.size());
+                            }
+                        }
+                    }
+                    break;
+                }
+                if (tail.isEmpty() && !cta) {
+                    if (!(provenAd && mediaCollapsed
+                            && (isActionsRow(sib)
+                                || isLongCaptionRow(sib)))) {
+                        probeTailRow(grp, sib, provenAd, mediaCollapsed);
+                        break;
+                    }
+                }
+                // 1.7fix18: long caption after the ad
+                // actions row (height >400) is this ad's
+                // tail, not next post media.
+                // 1.7fix25: long caption may be the FIRST
+                // tail row (actions already collapsed in
+                // the group, Vantix caption left visible);
+                // fix18 required !tail.isEmpty() here while
+                // the first-row check above allowed it, so
+                // height>400 broke the loop anyway.
+                boolean longCaption = !cta && provenAd
+                        && mediaCollapsed
+                        && isLongCaptionRow(sib);
+                if (!cta && !longCaption
+                        && (sib.getHeight() <= 0
+                        || sib.getHeight() > 400)) break;
+                // 1.7fix16: non-CTA tail cap. Actions+
+                // caption/date is at most 2 short rows
+                // (often 1 combined row, diag h=265/275/
+                // 286); a 3rd short row is the next post
+                // header (ordinary headers carry no
+                // rotating subtitle, isNextPostHeader
+                // misses them). Eating it left normal
+                // media headless. CTA tails keep 5.
+                if (cta) sawCta = true;
+                if (!sawCta && sib.getHeight() <= 400) {
+                    if (shortTail >= 2) break;
+                    shortTail++;
+                }
+                tail.add(sib);
+            }
+            if (tail.isEmpty()) return;
+            StringBuilder heights = new StringBuilder();
+            for (View row : tail) {
+                if (heights.length() > 0) heights.append(',');
+                heights.append(row.getHeight());
+                collapseRow(row);
+                grp.add(row);
+            }
+            rv.requestLayout();
+            diag("adblock tail-extend rows=" + tail.size()
+                    + " heights=[" + heights + "]");
+        } catch (Throwable ignored) {}
+    }
+
+    private static boolean subtreeHasAdLabel(View root) {
+        java.util.ArrayDeque<View> stack = new java.util.ArrayDeque<View>();
+        stack.push(root);
+        int budget = 200;
+        while (!stack.isEmpty() && budget-- > 0) {
+            View v = stack.pop();
+            if (sponsoredSweepLabel(v) != null) return true;
+            if (v instanceof ViewGroup) {
+                ViewGroup g = (ViewGroup) v;
+                for (int i = g.getChildCount() - 1; i >= 0; i--)
+                    stack.push(g.getChildAt(i));
+            }
+        }
+        return false;
+    }
+
     private static void scanChildSubtree(View child, int[] budget) {
         if (child == null) return;
         synchronized (collapsedContainers) {
             if (collapsedContainers.containsKey(child)) {
+                // 1.7fix38 sweep-layer restore: bind hook
+                // missed this adapter in fix25 (diag: no
+                // recycle-restore), so a collapsed row with
+                // normal-header evidence (avatar/more-
+                // actions cd) and no ad label is restored
+                // here. An ad header with Litho-cleared
+                // label looks identical; restoring an ad
+                // header beats eating a normal post.
+                // Sweep re-collapses if label reappears.
+                try {
+                    if (isNextPostHeader(child)
+                            && !subtreeHasAdLabel(child)) {
+                        diag("adblock sweep recycle-restore"
+                                + " ver=1.7fix45 h="
+                                + child.getHeight());
+                        restoreGroup(child);
+                        synchronized (collapsedContainers) {
+                            if (collapsedContainers.containsKey(child)) {
+                                java.util.List<View> self =
+                                        new ArrayList<View>();
+                                self.add(child);
+                                synchronized (collapsedGroups) {
+                                    collapsedGroups.put(child, self);
+                                }
+                                restoreGroup(child);
+                            }
+                        }
+                        return;
+                    }
+                } catch (Throwable ignored) {}
                 // Restored by layout after a 0-height collapse:
                 // re-collapse it and its group siblings.
                 if (child.getVisibility() == View.VISIBLE
@@ -4509,22 +7039,63 @@ public class InstagramHook {
                     }
                     if (grp != null) {
                         for (View r : grp) collapseRow(r);
+                        extendCollapsedTail(child, grp);
                     } else {
                         collapseRow(child);
                     }
                     if (child.getParent() instanceof View) {
                         ((View) child.getParent()).requestLayout();
                     }
-                    diag("adblock re-collapse restored row h="
-                            + child.getHeight());
+                    // 1.7fix45: diag broadcast per re-collapse
+                    // churned the main thread during scroll.
+                    if ((++reCollapseLogCount) <= 5
+                            || reCollapseLogCount % 50 == 0)
+                        diag("adblock re-collapse restored row h="
+                                + child.getHeight());
+                } else {
+                    // 1.7fix13: tail rows bind after the
+                    // group collapsed and nothing restores
+                    // it, so extension must run on plain
+                    // rescans too (diag 05:49 actions+
+                    // caption left visible). Cheap: group
+                    // lookup + first following row only
+                    // until a tail actually binds.
+                    java.util.List<View> grp = null;
+                    synchronized (collapsedGroups) {
+                        grp = collapsedGroups.get(child);
+                        if (grp == null) {
+                            for (java.util.List<View> g
+                                    : collapsedGroups.values()) {
+                                if (g != null && g.contains(child)) {
+                                    grp = g; break;
+                                }
+                            }
+                        }
+                    }
+                    if (grp != null)
+                        extendCollapsedTail(child, grp);
                 }
                 return;
             }
         }
         java.util.ArrayDeque<View> stack = new java.util.ArrayDeque<View>();
         stack.push(child);
-        View recommendLabel = null;
-        boolean recommendCompanion = false;
+        View threadsJoinedLabel = null;
+        String threadsJoinedText = null;
+        boolean threadsHeader = false;
+        View pymkLabel = null;
+        boolean pymkCompanion = false;
+        // 1.7fix10: suggested-USERS card (Zen 2026-12-24
+        // 这种不能放): title row exact 为你推荐 + 查看全部
+        // in the SAME row. A suggested POST header has
+        // 为你推荐 as subtitle but no 查看全部, so it never
+        // triggers; collapse additionally requires follow-
+        // button card evidence (below), never the title
+        // alone. Deliberately NOT in adLabelKind, so
+        // setText/bind paths cannot hide suggested posts.
+        boolean sugUsersTitle = false;
+        boolean sugUsersSeeAll = false;
+        boolean sugUsersFollow = false;
         while (!stack.isEmpty() && budget[0] > 0) {
             View v = stack.pop();
             budget[0]--;
@@ -4542,20 +7113,66 @@ public class InstagramHook {
                     return; // one sponsored label per post
                 }
             }
-            // test36 suggested-users promo: 为你推荐 alone is
-            // also a normal post subtitle, so require 查看全部
-            // or 关注 in the same row subtree before collapsing.
-            if (viewHasExactText(v, "为你推荐")) {
-                if (recommendLabel == null) recommendLabel = v;
-            } else if (viewHasExactText(v, "查看全部")
-                    || viewHasExactText(v, "关注")) {
-                recommendCompanion = true;
+            // 1.7fix45 perf: exact-text sources read once
+            // per node (was up to 7 viewHasExactText calls,
+            // each re-reading text/cd + reflective getText).
+            java.util.HashSet<String> exact =
+                    new java.util.HashSet<String>();
+            try {
+                if (v instanceof TextView) {
+                    CharSequence t = ((TextView) v).getText();
+                    if (t != null) exact.add(t.toString().trim());
+                }
+                CharSequence cd = v.getContentDescription();
+                if (cd != null) exact.add(cd.toString().trim());
+                String rt = reflectedText(v);
+                if (rt != null) exact.add(rt);
+            } catch (Throwable ignored) {}
+            // 1.7fix9: 为你推荐 suggested posts show normally
+            // (test36/fix7 blocking removed per Zen).
+            if (exact.contains("Threads")) {
+                threadsHeader = true;
+            } else if (threadsJoinedLabel == null) {
+                String jt = null;
+                if (v instanceof TextView) {
+                    CharSequence t = ((TextView) v).getText();
+                    if (t != null) jt = t.toString().trim();
+                }
+                if (jt != null && isThreadsJoinedLabel(jt)) {
+                    threadsJoinedLabel = v;
+                    threadsJoinedText = jt;
+                }
             }
-            if (recommendLabel != null && recommendCompanion) {
+            if (threadsHeader && threadsJoinedLabel != null) {
                 try {
-                    collapseForLabel(recommendLabel, "为你推荐", 0, "sweep");
+                    collapseForLabel(threadsJoinedLabel,
+                            threadsJoinedText, 0, "sweep");
                 } catch (Throwable ignored) {}
                 return;
+            }
+            // 1.7fix8: facebook PYMK card combo in one row.
+            if (exact.contains("可能认识")) {
+                if (pymkLabel == null) pymkLabel = v;
+            } else if (exact.contains("打开应用")
+                    || exact.contains("查看主页")
+                    || exact.contains("推荐用户")) {
+                pymkCompanion = true;
+            }
+            if (pymkLabel != null && pymkCompanion) {
+                try {
+                    collapseForLabel(pymkLabel, "可能认识", 0, "sweep");
+                } catch (Throwable ignored) {}
+                return;
+            }
+            if (exact.contains("为你推荐")
+                    || exact.contains("Suggested for you")) {
+                sugUsersTitle = true;
+            } else if (exact.contains("查看全部")
+                    || exact.contains("See all")) {
+                sugUsersSeeAll = true;
+            } else if (exact.contains("关注")
+                    || exact.contains("Follow")) {
+                sugUsersFollow = true;
             }
             if (v instanceof ViewGroup) {
                 ViewGroup g = (ViewGroup) v;
@@ -4563,6 +7180,62 @@ public class InstagramHook {
                     stack.push(g.getChildAt(i));
                 }
             }
+        }
+        // 1.7fix10: collapse the suggested-users unit only
+        // with card evidence: follow button in this row, or
+        // the next RV row is a user-card row (关注 + 为你推荐
+        // exact, not a post header). Title alone = no-op.
+        if (sugUsersTitle && sugUsersSeeAll) {
+            try {
+                java.util.List<View> rows =
+                        new ArrayList<View>();
+                rows.add(child);
+                boolean cardEvidence = sugUsersFollow;
+                if (!cardEvidence
+                        && child.getParent() instanceof ViewGroup
+                        && child.getParent().getClass().getName()
+                                .contains("RecyclerView")) {
+                    ViewGroup rv = (ViewGroup) child.getParent();
+                    int idx = rv.indexOfChild(child);
+                    if (idx >= 0 && idx + 1 < rv.getChildCount()) {
+                        View sib = rv.getChildAt(idx + 1);
+                        if (sib != null && !isStoryRow(sib)
+                                && !isNextPostHeader(sib)
+                                && (subtreeHasExactText(sib, "关注")
+                                    || subtreeHasExactText(sib, "Follow"))
+                                && (subtreeHasExactText(sib, "为你推荐")
+                                    || subtreeHasExactText(sib,
+                                            "Suggested for you"))) {
+                            rows.add(sib);
+                            cardEvidence = true;
+                        }
+                    }
+                }
+                if (cardEvidence) {
+                    StringBuilder heights = new StringBuilder();
+                    boolean anyNew = false;
+                    for (View row : rows) {
+                        if (heights.length() > 0) heights.append(',');
+                        heights.append(row.getHeight());
+                        if (collapseRow(row)) anyNew = true;
+                    }
+                    synchronized (collapsedGroups) {
+                        collapsedGroups.put(child, rows);
+                    }
+                    if (anyNew) {
+                        if (child.getParent() instanceof View) {
+                            ((View) child.getParent())
+                                    .requestLayout();
+                        }
+                        adViewHidden++;
+                        diag("adblock view-label hide #"
+                                + adViewHidden
+                                + " label=为你推荐用户卡 source=sweep"
+                                + " rows=" + rows.size()
+                                + " heights=[" + heights + "]");
+                    }
+                }
+            } catch (Throwable ignored) {}
         }
     }
 
@@ -5886,24 +8559,36 @@ public class InstagramHook {
                     new AvcTranscoder.Progress() {
                         // 1.6bug37: label already is
                         // "Zen：转码视频" (double prefix
-                        // before); ETA from pct velocity,
+                        // before); percent only since 1.7fix5,
                         // EMA-smoothed so it does not jump.
                         private long t0;
                         private double etaEma = -1;
+                        private int lastPct = -1;
+                        private long etaAtMs;
                         public void note(int pct, String label) {
                             long now = System.currentTimeMillis();
                             if (t0 == 0) t0 = now;
                             String text = label + " " + pct + "%";
                             // Transcode pct spans 72..92.
+                            // 1.7fix4: heartbeat notes arrive
+                            // 1/s at the same pct; pill text must
+                            // count down between pct steps,
+                            // not freeze (90% sat ~1min).
                             if (pct > 73 && pct < 92) {
-                                double elapsed =
-                                        (now - t0) / 1000.0;
-                                double eta = elapsed
-                                        * (92 - pct)
-                                        / Math.max(1, pct - 72);
-                                etaEma = etaEma < 0 ? eta
-                                        : etaEma * 0.7 + eta * 0.3;
-                                text += etaText(etaEma);
+                                if (pct != lastPct) {
+                                    lastPct = pct;
+                                    double elapsed =
+                                            (now - t0) / 1000.0;
+                                    double eta = elapsed
+                                            * (92 - pct)
+                                            / Math.max(1, pct - 72);
+                                    etaEma = etaEma < 0 ? eta
+                                            : etaEma * 0.7 + eta * 0.3;
+                                    etaAtMs = now;
+                                }
+                                double left = Math.max(1, etaEma
+                                        - (now - etaAtMs) / 1000.0);
+                                text += etaText(left);
                             }
                             progressNote(text);
                         }
@@ -6096,21 +8781,17 @@ public class InstagramHook {
 
     // 1.4.8 progress pill (Xiaohongshu style): dark rounded,
     // bottom-center, shown immediately on click; download/encode
-    // % + ETA feed it via progressNote, result stays briefly.
+    // % only feed it via progressNote, result stays briefly.
     private static volatile long lastPillDiagAt;
     private static volatile String lastProgressText;
     private static volatile long lastProgressAt;
 
-    // 1.6bug39: ETA clamp. First tiny download chunk made
-    // speed ~bytes/s -> "还剩约27327秒". Never show absurd
-    // ETA: gate + clamp + minute format.
+    // 1.7fix5: ETA removed entirely (Zen 2026-12-24,
+    // estimates were never accurate); percent only.
     private static String etaText(double sec) {
-        if (Double.isNaN(sec) || Double.isInfinite(sec)
-                || sec > 3600) return "";
-        long v = Math.max(1, Math.min(600, Math.round(sec)));
-        if (v >= 90) return " · 还剩约" + (v / 60) + "分"
-                + (v % 60) + "秒";
-        return " · 还剩约" + v + "秒";
+        // 1.7fix5: Zen rule 2026-12-24, pill shows
+        // percent only, no remaining-seconds ETA.
+        return "";
     }
 
     private static void progressNote(final String text) {
@@ -6910,7 +9591,7 @@ public class InstagramHook {
     }
 
     // Same verified-download pattern as XHS: HTTP 200, Content-Length,
-    // truncated check, 500MB cap, progress with % + ETA.
+    // truncated check, 500MB cap, progress with % only.
     private static void download(String url, File out, String label) throws Exception {
         Exception last=null;
         for(int a=0;a<3;a++){
@@ -6946,7 +9627,7 @@ public class InstagramHook {
                     lastUi = nowMs;
                     double sec = Math.max(0.2, (nowMs - t0) / 1000.0);
                     double instSpeed = total / sec;
-                    // EMA speed + ETA: raw total/sec jumped
+                    // EMA speed (ETA display removed 1.7fix5)
                     // several seconds between updates when
                     // the CDN burst/stalled.
                     speedEma = speedEma < 0 ? instSpeed
@@ -6958,7 +9639,7 @@ public class InstagramHook {
                                 ? (expected - total) / speed : 0;
                         etaEma = etaEma < 0 ? etaRaw
                                 : etaEma * 0.7 + etaRaw * 0.3;
-                        // Gate: no ETA until enough bytes /
+                        // Gate kept; etaText returns empty /
                         // time for a sane speed estimate.
                         String eta = (total >= 65536
                                 && sec >= 1.0 && pct >= 1)

@@ -76,10 +76,9 @@ final class KuaishouSave {
     }
 
     private static String etaText(double sec) {
-        if (Double.isNaN(sec) || Double.isInfinite(sec) || sec > 3600) return "";
-        long v = Math.max(1, Math.min(600, Math.round(sec)));
-        if (v >= 90) return " \u00b7 \u8fd8\u5269\u7ea6" + (v / 60) + "\u5206" + (v % 60) + "\u79d2";
-        return " \u00b7 \u8fd8\u5269\u7ea6" + v + "\u79d2";
+        // 1.7fix5: Zen rule 2026-12-24, pill shows
+        // percent only, no remaining-seconds ETA.
+        return "";
     }
 
     // ---- Mode decision, authoritative (1.5bug53) ------------------------
@@ -625,7 +624,7 @@ final class KuaishouSave {
                     fos.write(buf, 0, n);
                     total += n;
                     // 1.6bug55: real % + remaining seconds (EMA,
-                    // gated like X so no absurd ETA at the start).
+                    // gated like X; ETA display removed 1.7fix5).
                     if (expected > 0) {
                         int pct = (int) Math.min(100, total * 100 / expected);
                         long elapsed = System.currentTimeMillis() - dlT0;
